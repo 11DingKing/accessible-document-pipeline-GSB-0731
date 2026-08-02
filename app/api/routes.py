@@ -11,6 +11,7 @@ from app.domain.exceptions import (
     JobNotFound,
     UnknownRedactionVersion,
 )
+from app.domain.models import manifest_version_for
 from app.domain.services import JobView
 
 from .schemas import (
@@ -20,6 +21,8 @@ from .schemas import (
     DocumentResponse,
     JobResponse,
     ManifestResponse,
+    RerunPlanEntry,
+    RerunPlanResponse,
 )
 
 router = APIRouter()
@@ -142,11 +145,32 @@ def list_attempts(job_id: str, request: Request) -> list[AttemptResponse]:
     ]
 
 
+@router.get("/documents/{document_id}/rerun-plan", response_model=RerunPlanResponse)
+def rerun_plan(document_id: str, request: Request, redactionVersion: str = "R2") -> RerunPlanResponse:
+    service = _container(request).jobs
+    try:
+        plans = service.rerun_plan(document_id, redactionVersion)
+    except DocumentNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except UnknownRedactionVersion as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    return RerunPlanResponse(
+        documentId=document_id,
+        targetVersion=redactionVersion,
+        manifestVersion=manifest_version_for(redactionVersion),
+        pages=[
+            RerunPlanEntry(pageId=p.page_id, action=p.action, fromVersion=p.from_version)
+            for p in plans
+        ],
+    )
+
+
 @router.get("/documents/{document_id}/manifest", response_model=ManifestResponse)
-def get_manifest(document_id: str, request: Request) -> ManifestResponse:
-    manifest = _container(request).storage.get_manifest(document_id)
+def get_manifest(document_id: str, request: Request, version: str | None = None) -> ManifestResponse:
+    manifest = _container(request).storage.get_manifest(document_id, version=version)
     if manifest is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no manifest for {document_id}")
+        suffix = f" ({version})" if version else ""
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no manifest for {document_id}{suffix}")
     return ManifestResponse(
         manifestId=manifest.manifest_id,
         documentId=manifest.document_id,

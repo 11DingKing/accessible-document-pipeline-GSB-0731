@@ -1,19 +1,50 @@
 {
   "manifestVersion": "artifact.v1",
   "documents": [
-    {"documentId": "DOC-11", "pages": [{"pageId": "P-11-1", "kind": "TEXT"}, {"pageId": "P-11-2", "kind": "SCAN"}, {"pageId": "P-11-3", "kind": "SCAN"}]},
-    {"documentId": "DOC-12", "pages": [{"pageId": "P-12-1", "kind": "SCAN"}]}
+    {
+      "documentId": "DOC-11",
+      "pages": [
+        { "pageId": "P-11-1", "kind": "TEXT" },
+        { "pageId": "P-11-2", "kind": "SCAN" },
+        { "pageId": "P-11-3", "kind": "SCAN" }
+      ]
+    },
+    {
+      "documentId": "DOC-12",
+      "pages": [{ "pageId": "P-12-1", "kind": "SCAN" }]
+    },
+    {
+      "documentId": "DOC-R3",
+      "pages": [
+        { "pageId": "P-R3-1", "kind": "SCAN" },
+        { "pageId": "P-R3-2", "kind": "TEXT" },
+        { "pageId": "P-R3-3", "kind": "TEXT" }
+      ]
+    }
   ],
   "fakeOcr": {
-    "P-11-2": {"attempt1": "TIMEOUT", "attempt2": "身份证号 110101199001011234"},
-    "P-11-3": {"attempt1": "电话 13800138000"},
-    "P-12-1": {"attempt1": "HEADING: 法律援助决定书"}
+    "P-11-2": {
+      "attempt1": "TIMEOUT",
+      "attempt2": "身份证号 110101199001011234"
+    },
+    "P-11-3": { "attempt1": "电话 13800138000" },
+    "P-12-1": { "attempt1": "HEADING: 法律援助决定书" },
+    "P-R3-1": {
+      "attempt1": "申请人 身份证号 110101199001011234 联系电话 13800138000"
+    }
+  },
+  "fakeText": {
+    "P-R3-2": "紧急联系人 电话 13900139000",
+    "P-R3-3": "HEADING: 法律援助申请材料清单"
   },
   "redactionRules": [
-    {"version": "R1", "types": ["PRC_ID"]},
-    {"version": "R2", "types": ["PRC_ID", "MOBILE_PHONE"], "succeeds": "R1"}
+    { "version": "R1", "types": ["PRC_ID"] },
+    { "version": "R2", "types": ["PRC_ID", "MOBILE_PHONE"], "succeeds": "R1" }
   ],
-  "lease": {"durationSeconds": 30, "renewBeforeSeconds": 10},
-  "invariants": ["successful page artifacts are not duplicated", "old manifests remain immutable", "cancelled jobs never publish a final manifest"]
+  "lease": { "durationSeconds": 30, "renewBeforeSeconds": 10 },
+  "invariants": [
+    "successful page artifacts are not duplicated",
+    "old manifests remain immutable",
+    "cancelled jobs never publish a final manifest"
+  ]
 }
-

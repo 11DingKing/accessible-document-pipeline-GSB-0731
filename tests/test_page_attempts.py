@@ -29,7 +29,10 @@ def _page(env, document_id: str, page_id: str):
 
 def _dirty_artifact(env, page_id: str):
     """An artifact a zombie worker might try to write late (wrong content)."""
-    return build_page_artifact("DOC-11", _page(env, "DOC-11", page_id), "迟到的脏数据")
+    return build_page_artifact(
+        "DOC-11", _page(env, "DOC-11", page_id), "迟到的脏数据",
+        raw_text="迟到的脏数据", redaction_version="R2",
+    )
 
 
 def _attempts_for(env, page_id: str):

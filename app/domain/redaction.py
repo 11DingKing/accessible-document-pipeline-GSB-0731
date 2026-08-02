@@ -23,10 +23,48 @@ REDACTION_RULES: dict[str, tuple[str, ...]] = {
     "R2": ("PRC_ID", "MOBILE_PHONE"),
 }
 
+# Dependency graph: each version succeeds (builds on) at most one earlier
+# version, forming a chain. Used to compute precise rerun sets on upgrades.
+RULE_SUCCEEDS: dict[str, str | None] = {
+    "R1": None,
+    "R2": "R1",
+}
+
 # R2 succeeds R1, so it is the default for new jobs.
 ACTIVE_REDACTION_VERSION = "R2"
 
 MASK_TEMPLATE = "[REDACTED:{type}]"
+
+
+def rule_ancestors(version: str) -> list[str]:
+    """Earlier versions on the succeeds chain, nearest first."""
+    if version not in REDACTION_RULES:
+        raise UnknownRedactionVersion(f"unknown redaction rules version: {version!r}")
+    ancestors: list[str] = []
+    current = RULE_SUCCEEDS.get(version)
+    while current is not None:
+        ancestors.append(current)
+        current = RULE_SUCCEEDS.get(current)
+    return ancestors
+
+
+def rule_delta(from_version: str, to_version: str) -> tuple[frozenset[str], frozenset[str]]:
+    """(added, removed) sensitive types when moving from one version to another."""
+    for version in (from_version, to_version):
+        if version not in REDACTION_RULES:
+            raise UnknownRedactionVersion(f"unknown redaction rules version: {version!r}")
+    from_types = frozenset(REDACTION_RULES[from_version])
+    to_types = frozenset(REDACTION_RULES[to_version])
+    return to_types - from_types, from_types - to_types
+
+
+def scan_sensitive_types(text: str) -> tuple[str, ...]:
+    """All known sensitive types present in the text (registry-wide scan).
+
+    Recorded per page artifact so rerun-set planning can decide exactly
+    which pages a rule upgrade affects, without re-running OCR.
+    """
+    return tuple(sorted(t for t, pattern in _PATTERNS.items() if pattern.search(text)))
 
 
 def resolve_redaction_version(requested: str | None) -> str:

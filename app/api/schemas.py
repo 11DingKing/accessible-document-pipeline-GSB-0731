@@ -52,6 +52,19 @@ class AttemptResponse(BaseModel):
     finishedAt: float | None
 
 
+class RerunPlanEntry(BaseModel):
+    pageId: str
+    action: str  # DONE | REUSE | RERUN
+    fromVersion: str | None
+
+
+class RerunPlanResponse(BaseModel):
+    documentId: str
+    targetVersion: str
+    manifestVersion: str
+    pages: list[RerunPlanEntry]
+
+
 class ManifestResponse(BaseModel):
     manifestId: str
     documentId: str

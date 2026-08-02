@@ -10,6 +10,17 @@ from enum import StrEnum
 
 MANIFEST_VERSION = "artifact.v1"
 
+# Manifests are published per redaction-rules version; an upgrade to the
+# rules yields a new manifestVersion while older manifests stay immutable.
+MANIFEST_VERSIONS: dict[str, str] = {
+    "R1": "artifact.v1",
+    "R2": "artifact.v2",
+}
+
+
+def manifest_version_for(redaction_version: str) -> str:
+    return MANIFEST_VERSIONS.get(redaction_version, MANIFEST_VERSION)
+
 
 class PageKind(StrEnum):
     TEXT = "TEXT"  # text can be extracted directly by the converter
@@ -103,6 +114,9 @@ class PageArtifact:
     blocks: tuple[Block, ...]
     requires_alt_text: bool
     content_hash: str
+    redaction_version: str  # the rules version that produced this content
+    source_hash: str  # hash of the raw extracted text (pre-redaction)
+    matched_types: tuple[str, ...]  # sensitive types found in the raw text
 
 
 @dataclass(frozen=True)

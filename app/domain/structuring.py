@@ -12,6 +12,7 @@ import hashlib
 import json
 
 from .models import Block, Page, PageArtifact, PageKind
+from .redaction import scan_sensitive_types
 
 _HEADING_PREFIX = "HEADING:"
 
@@ -62,26 +63,45 @@ def page_input_hash(
     )
 
 
-def build_page_artifact(document_id: str, page: Page, redacted_text: str) -> PageArtifact:
-    """Build a page artifact whose hash depends only on its content."""
-    blocks = blocks_from_text(page.page_id, redacted_text)
-    requires_alt_text = page.kind is PageKind.SCAN
-    content = {
-        "documentId": document_id,
-        "pageId": page.page_id,
-        "pageIndex": page.page_index,
-        "kind": str(page.kind),
-        "requiresAltText": requires_alt_text,
+def artifact_content(artifact: PageArtifact) -> dict:
+    """The canonical content a page artifact's hash covers."""
+    return {
+        "documentId": artifact.document_id,
+        "pageId": artifact.page_id,
+        "pageIndex": artifact.page_index,
+        "kind": str(artifact.kind),
+        "requiresAltText": artifact.requires_alt_text,
+        "redactionVersion": artifact.redaction_version,
+        "sourceHash": artifact.source_hash,
+        "matchedTypes": list(artifact.matched_types),
         "blocks": [
-            {"blockId": b.block_id, "kind": b.kind, "text": b.text, "level": b.level} for b in blocks
+            {"blockId": b.block_id, "kind": b.kind, "text": b.text, "level": b.level}
+            for b in artifact.blocks
         ],
     }
-    return PageArtifact(
+
+
+def build_page_artifact(
+    document_id: str,
+    page: Page,
+    redacted_text: str,
+    *,
+    raw_text: str,
+    redaction_version: str,
+) -> PageArtifact:
+    """Build a page artifact whose hash depends only on its content."""
+    artifact = PageArtifact(
         document_id=document_id,
         page_id=page.page_id,
         page_index=page.page_index,
         kind=page.kind,
-        blocks=blocks,
-        requires_alt_text=requires_alt_text,
-        content_hash=sha256_hex(content),
+        blocks=blocks_from_text(page.page_id, redacted_text),
+        requires_alt_text=page.kind is PageKind.SCAN,
+        content_hash="",
+        redaction_version=redaction_version,
+        source_hash=sha256_hex(raw_text),
+        matched_types=scan_sensitive_types(raw_text),
+    )
+    return PageArtifact(
+        **{**artifact.__dict__, "content_hash": sha256_hex(artifact_content(artifact))}
     )

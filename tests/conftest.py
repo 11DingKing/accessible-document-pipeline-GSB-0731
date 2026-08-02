@@ -37,10 +37,17 @@ def success_scripts(materials: dict) -> dict[str, list[str]]:
 class Env:
     """A self-contained pipeline: storage + services + scripted adapters."""
 
-    def __init__(self, materials: dict, ocr: FakeOcr | None = None, converter=None) -> None:
-        self.storage = SqliteStorage(":memory:")
-        self.clock = MutableClock()
-        self.converter = converter or FakeConverter()
+    def __init__(
+        self,
+        materials: dict,
+        ocr: FakeOcr | None = None,
+        converter=None,
+        storage: SqliteStorage | None = None,
+        clock: MutableClock | None = None,
+    ) -> None:
+        self.storage = storage or SqliteStorage(":memory:")
+        self.clock = clock or MutableClock()
+        self.converter = converter or FakeConverter(texts=materials.get("fakeText", {}))
         self.ocr = ocr or FakeOcr.from_materials(materials["fakeOcr"])
         self.documents = DocumentService(self.storage)
         self.jobs = JobService(self.storage, self.clock)
@@ -58,12 +65,15 @@ class Env:
     def submit(self, document_id: str, redaction_version: str | None = None):
         return self.jobs.submit(document_id, redaction_version)
 
-    def snapshot(self, document_id: str) -> dict:
+    def snapshot(self, document_id: str, version: str | None = None) -> dict:
         """The observable, determinism-relevant output of a run."""
-        manifest = self.storage.get_manifest(document_id)
-        assert manifest is not None, f"no manifest published for {document_id}"
-        artifacts = self.storage.list_page_artifacts(document_id)
+        manifest = self.storage.get_manifest(document_id, version=version)
+        assert manifest is not None, f"no {version or 'latest'} manifest for {document_id}"
+        artifacts = self.storage.list_page_artifacts(
+            document_id, version=manifest.redaction_version
+        )
         return {
+            "manifestVersion": manifest.manifest_version,
             "pageOrder": [a.page_id for a in artifacts],
             "artifactHashes": [(a.page_id, a.content_hash) for a in artifacts],
             "redactionVersion": manifest.redaction_version,
@@ -76,8 +86,8 @@ class Env:
 
 @pytest.fixture()
 def make_env(materials):
-    def _make(ocr: FakeOcr | None = None, converter=None) -> Env:
-        return Env(materials, ocr=ocr, converter=converter)
+    def _make(ocr: FakeOcr | None = None, converter=None, storage=None, clock=None) -> Env:
+        return Env(materials, ocr=ocr, converter=converter, storage=storage, clock=clock)
 
     return _make
 

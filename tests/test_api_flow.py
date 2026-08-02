@@ -41,7 +41,7 @@ def test_full_conversion_flow(client):
     manifest = client.get("/documents/DOC-12/manifest")
     assert manifest.status_code == 200
     body = manifest.json()
-    assert body["manifestVersion"] == "artifact.v1"
+    assert body["manifestVersion"] == "artifact.v2"  # R2 -> artifact.v2
     assert body["redactionVersion"] == "R2"
     assert body["manifestHash"] == view["manifestHash"]
     assert [p["pageId"] for p in body["pages"]] == ["P-12-1"]
@@ -135,3 +135,42 @@ def test_attempts_endpoint_exposes_ledger(client):
         assert len(a["inputHash"]) == 64
     assert "OCR timed out" in p112[0]["error"]
     assert p112[0]["inputHash"] != p112[1]["inputHash"]
+
+
+def test_rerun_plan_and_versioned_manifests_via_api(client):
+    container = client.app.state.container
+
+    # R1 baseline on the DOC-R3 fixture (both-hit page, phone-only page, clean page)
+    job1 = client.post("/jobs", json={"documentId": "DOC-R3", "redactionVersion": "R1"}).json()
+    container.worker.run_until_idle()
+    v1 = client.get("/documents/DOC-R3/manifest", params={"version": "artifact.v1"})
+    assert v1.status_code == 200
+    assert v1.json()["redactionVersion"] == "R1"
+
+    # precise rerun set for the R2 upgrade
+    plan = client.get("/documents/DOC-R3/rerun-plan", params={"redactionVersion": "R2"})
+    assert plan.status_code == 200
+    assert plan.json()["manifestVersion"] == "artifact.v2"
+    assert {p["pageId"]: p["action"] for p in plan.json()["pages"]} == {
+        "P-R3-1": "RERUN",
+        "P-R3-2": "RERUN",
+        "P-R3-3": "REUSE",
+    }
+    assert client.get("/documents/NOPE/rerun-plan").status_code == 404
+
+    # run the upgrade
+    job2 = client.post("/jobs", json={"documentId": "DOC-R3", "redactionVersion": "R2"}).json()
+    container.worker.run_until_idle()
+    assert client.get(f"/jobs/{job2['jobId']}").json()["status"] == "SUCCEEDED"
+
+    # only the affected pages got attempts
+    attempts = client.get(f"/jobs/{job2['jobId']}/attempts").json()
+    assert [a["pageId"] for a in attempts] == ["P-R3-1", "P-R3-2"]
+
+    # latest manifest is now the complete v2; v1 is still there, unchanged
+    latest = client.get("/documents/DOC-R3/manifest").json()
+    assert latest["manifestVersion"] == "artifact.v2"
+    assert latest["redactionVersion"] == "R2"
+    v1_after = client.get("/documents/DOC-R3/manifest", params={"version": "artifact.v1"}).json()
+    assert v1_after["manifestHash"] == v1.json()["manifestHash"]
+    assert latest["readingOrder"] == v1_after["readingOrder"]

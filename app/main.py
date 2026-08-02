@@ -51,6 +51,7 @@ def build_container(
     path = Path(materials_path) if materials_path else _DEFAULT_MATERIALS
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
+        converter = FakeConverter(texts=data.get("fakeText", {}))
         ocr = FakeOcr.from_materials(data.get("fakeOcr", {}))
         for doc in data.get("documents", []):
             documents.register_document(

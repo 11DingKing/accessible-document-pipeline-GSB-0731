@@ -106,8 +106,18 @@ class StoragePort(Protocol):
         ...
 
     # page artifacts
-    def get_page_artifact(self, document_id: str, page_id: str) -> PageArtifact | None: ...
-    def list_page_artifacts(self, document_id: str) -> list[PageArtifact]: ...
+    def get_page_artifact(
+        self, document_id: str, page_id: str, version: str | None = None
+    ) -> PageArtifact | None:
+        """Latest artifact for the page, or the one for a specific redaction version."""
+        ...
+    def list_page_artifacts(self, document_id: str, version: str | None = None) -> list[PageArtifact]: ...
+    def adopt_page_artifact(self, artifact: PageArtifact, target_version: str) -> PageArtifact:
+        """Reuse an unchanged artifact under a new redaction version.
+
+        Writes a row keyed by target_version with byte-identical content
+        (no regeneration). Idempotent; raises ArtifactConflict on mismatch."""
+        ...
 
     # page attempts (audit ledger with fencing)
     def begin_page_attempt(
@@ -147,13 +157,19 @@ class StoragePort(Protocol):
     def publish_manifest(self, job_id: str, worker_id: str, manifest: Manifest) -> PublishOutcome:
         """Atomically publish the final manifest and mark the job SUCCEEDED.
 
+        - keyed by (document_id, manifest_version): a new version coexists
+          with older manifests, which stay immutable
+        - the manifest row and its page-index rows are written in one
+          transaction, so readers only ever see a complete manifest
         - returns CANCELLED (and publishes nothing) when the job was cancelled
         - returns LEASE_LOST when the worker no longer owns the job
-        - when a manifest already exists for the document, ADOPTS it instead
-          of publishing a second one (raises ArtifactConflict on hash mismatch)
+        - when a manifest already exists for the same version, ADOPTS it
+          instead of publishing a second one (ArtifactConflict on mismatch)
         """
         ...
-    def get_manifest(self, document_id: str) -> Manifest | None: ...
+    def get_manifest(self, document_id: str, version: str | None = None) -> Manifest | None:
+        """The manifest for a version, or the latest published one."""
+        ...
 
 
 @runtime_checkable

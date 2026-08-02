@@ -29,7 +29,7 @@ from app.domain.models import (
     PageKind,
 )
 from app.domain.ports import AttemptOutcome, PublishOutcome
-from app.domain.structuring import canonical_json
+from app.domain.structuring import artifact_content, canonical_json
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -55,13 +55,14 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at        REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS page_artifacts (
-    document_id   TEXT NOT NULL,
-    page_id       TEXT NOT NULL,
-    page_index    INTEGER NOT NULL,
-    kind          TEXT NOT NULL,
-    content_json  TEXT NOT NULL,
-    content_hash  TEXT NOT NULL,
-    PRIMARY KEY (document_id, page_id)
+    document_id      TEXT NOT NULL,
+    page_id          TEXT NOT NULL,
+    artifact_version TEXT NOT NULL,
+    page_index       INTEGER NOT NULL,
+    kind             TEXT NOT NULL,
+    content_json     TEXT NOT NULL,
+    content_hash     TEXT NOT NULL,
+    PRIMARY KEY (document_id, page_id, artifact_version)
 );
 CREATE TABLE IF NOT EXISTS page_attempts (
     attempt_id     TEXT PRIMARY KEY,
@@ -78,11 +79,20 @@ CREATE TABLE IF NOT EXISTS page_attempts (
     finished_at    REAL
 );
 CREATE TABLE IF NOT EXISTS manifests (
-    manifest_id   TEXT PRIMARY KEY,
-    document_id   TEXT NOT NULL UNIQUE,
-    manifest_hash TEXT NOT NULL,
-    content_json  TEXT NOT NULL,
-    published_at  REAL NOT NULL
+    manifest_id      TEXT PRIMARY KEY,
+    document_id      TEXT NOT NULL,
+    manifest_version TEXT NOT NULL,
+    manifest_hash    TEXT NOT NULL,
+    content_json     TEXT NOT NULL,
+    published_at     REAL NOT NULL,
+    UNIQUE (document_id, manifest_version)
+);
+CREATE TABLE IF NOT EXISTS manifest_pages (
+    manifest_id  TEXT NOT NULL,
+    page_id      TEXT NOT NULL,
+    page_index   INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    PRIMARY KEY (manifest_id, page_id)
 );
 """
 
@@ -245,21 +255,43 @@ class SqliteStorage:
 
     # -- page artifacts --------------------------------------------------------
 
-    def get_page_artifact(self, document_id: str, page_id: str) -> PageArtifact | None:
+    def get_page_artifact(
+        self, document_id: str, page_id: str, version: str | None = None
+    ) -> PageArtifact | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM page_artifacts WHERE document_id = ? AND page_id = ?",
-                (document_id, page_id),
-            ).fetchone()
+            if version is None:
+                row = self._conn.execute(
+                    "SELECT * FROM page_artifacts WHERE document_id = ? AND page_id = ? "
+                    "ORDER BY artifact_version DESC LIMIT 1",
+                    (document_id, page_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM page_artifacts WHERE document_id = ? AND page_id = ? "
+                    "AND artifact_version = ?",
+                    (document_id, page_id, version),
+                ).fetchone()
             return self._row_to_artifact(row) if row else None
 
-    def list_page_artifacts(self, document_id: str) -> list[PageArtifact]:
+    def list_page_artifacts(self, document_id: str, version: str | None = None) -> list[PageArtifact]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM page_artifacts WHERE document_id = ? ORDER BY page_index",
-                (document_id,),
-            ).fetchall()
+            if version is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM page_artifacts WHERE document_id = ? "
+                    "ORDER BY page_index, artifact_version",
+                    (document_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM page_artifacts WHERE document_id = ? AND artifact_version = ? "
+                    "ORDER BY page_index",
+                    (document_id, version),
+                ).fetchall()
             return [self._row_to_artifact(r) for r in rows]
+
+    def adopt_page_artifact(self, artifact: PageArtifact, target_version: str) -> PageArtifact:
+        with self._lock, self._conn:
+            return self._insert_artifact(artifact, artifact_version=target_version)
 
     # -- page attempts (fenced ledger) ----------------------------------------
 
@@ -307,7 +339,7 @@ class SqliteStorage:
             attempt, rejection = self._fenced_attempt(attempt_id, worker_id, input_hash, now)
             if rejection is not None:
                 return rejection
-            stored = self._insert_artifact(artifact)
+            stored = self._insert_artifact(artifact, artifact_version=artifact.redaction_version)
             closed = self._close_attempt(attempt, AttemptStatus.SUCCEEDED, None, now)
             return AttemptOutcome(status="SUCCEEDED", attempt=closed, artifact=stored)
 
@@ -403,33 +435,27 @@ class SqliteStorage:
             finished_at=row["finished_at"],
         )
 
-    def _insert_artifact(self, artifact: PageArtifact) -> PageArtifact:
-        """Idempotent insert keyed by (document_id, page_id); call inside a tx."""
-        existing = self.get_page_artifact(artifact.document_id, artifact.page_id)
+    def _insert_artifact(self, artifact: PageArtifact, artifact_version: str) -> PageArtifact:
+        """Idempotent insert keyed by (document_id, page_id, artifact_version).
+
+        Call inside a transaction. The stored content is byte-identical to
+        the producing run's; the key only records which version it serves."""
+        existing = self.get_page_artifact(artifact.document_id, artifact.page_id, artifact_version)
         if existing is not None:
             if existing.content_hash != artifact.content_hash:
                 raise ArtifactConflict(
-                    f"page {artifact.page_id} already has artifact with different content"
+                    f"page {artifact.page_id} already has a {artifact_version} artifact "
+                    "with different content"
                 )
             return existing
-        content = {
-            "documentId": artifact.document_id,
-            "pageId": artifact.page_id,
-            "pageIndex": artifact.page_index,
-            "kind": str(artifact.kind),
-            "requiresAltText": artifact.requires_alt_text,
-            "blocks": [
-                {"blockId": b.block_id, "kind": b.kind, "text": b.text, "level": b.level}
-                for b in artifact.blocks
-            ],
-        }
         self._conn.execute(
             """INSERT INTO page_artifacts
-               (document_id, page_id, page_index, kind, content_json, content_hash)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+               (document_id, page_id, artifact_version, page_index, kind, content_json, content_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
-                artifact.document_id, artifact.page_id, artifact.page_index,
-                str(artifact.kind), canonical_json(content), artifact.content_hash,
+                artifact.document_id, artifact.page_id, artifact_version,
+                artifact.page_index, str(artifact.kind),
+                canonical_json(artifact_content(artifact)), artifact.content_hash,
             ),
         )
         return artifact
@@ -448,6 +474,9 @@ class SqliteStorage:
             blocks=blocks,
             requires_alt_text=bool(content["requiresAltText"]),
             content_hash=row["content_hash"],
+            redaction_version=content["redactionVersion"],
+            source_hash=content["sourceHash"],
+            matched_types=tuple(content["matchedTypes"]),
         )
 
     # -- manifest ----------------------------------------------------------------
@@ -460,23 +489,30 @@ class SqliteStorage:
             if job.status is not JobStatus.RUNNING or job.worker_id != worker_id:
                 return PublishOutcome(status="LEASE_LOST")
 
-            existing = self.get_manifest(manifest.document_id)
+            existing = self.get_manifest(manifest.document_id, version=manifest.manifest_version)
             if existing is not None:
                 if existing.manifest_hash != manifest.manifest_hash:
                     raise ArtifactConflict(
-                        f"document {manifest.document_id} already has a different manifest"
+                        f"document {manifest.document_id} already has a different "
+                        f"{manifest.manifest_version} manifest"
                     )
                 adopted = existing
             else:
+                # manifest row and its page-index rows commit together:
+                # readers only ever see a complete manifest, never mixed pages
                 self._conn.execute(
                     """INSERT INTO manifests
-                       (manifest_id, document_id, manifest_hash, content_json, published_at)
-                       VALUES (?, ?, ?, ?, ?)""",
+                       (manifest_id, document_id, manifest_version, manifest_hash,
+                        content_json, published_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
                     (
-                        manifest.manifest_id, manifest.document_id, manifest.manifest_hash,
-                        self._manifest_json(manifest), manifest.published_at,
+                        manifest.manifest_id, manifest.document_id, manifest.manifest_version,
+                        manifest.manifest_hash, self._manifest_json(manifest),
+                        manifest.published_at,
                     ),
                 )
+                for entry in manifest.page_entries:
+                    self._write_manifest_page(manifest.manifest_id, entry)
                 adopted = manifest
 
             updated = self._conn.execute(
@@ -491,20 +527,44 @@ class SqliteStorage:
                 status="ADOPTED" if existing is not None else "PUBLISHED", manifest=adopted
             )
 
-    def get_manifest(self, document_id: str) -> Manifest | None:
+    def _write_manifest_page(self, manifest_id: str, entry: dict) -> None:
+        """Write one page-index row. Seam for crash-injection tests."""
+        self._conn.execute(
+            "INSERT INTO manifest_pages (manifest_id, page_id, page_index, content_hash) "
+            "VALUES (?, ?, ?, ?)",
+            (manifest_id, entry["pageId"], entry["pageIndex"], entry["contentHash"]),
+        )
+
+    def get_manifest(self, document_id: str, version: str | None = None) -> Manifest | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM manifests WHERE document_id = ?", (document_id,)
-            ).fetchone()
+            if version is None:
+                row = self._conn.execute(
+                    "SELECT * FROM manifests WHERE document_id = ? "
+                    "ORDER BY published_at DESC, manifest_version DESC LIMIT 1",
+                    (document_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM manifests WHERE document_id = ? AND manifest_version = ?",
+                    (document_id, version),
+                ).fetchone()
             if row is None:
                 return None
+            pages = self._conn.execute(
+                "SELECT page_id, page_index, content_hash FROM manifest_pages "
+                "WHERE manifest_id = ? ORDER BY page_index",
+                (row["manifest_id"],),
+            ).fetchall()
             content = json.loads(row["content_json"])
             return Manifest(
                 manifest_id=row["manifest_id"],
                 document_id=row["document_id"],
-                manifest_version=content["manifestVersion"],
+                manifest_version=row["manifest_version"],
                 redaction_version=content["redactionVersion"],
-                page_entries=tuple(content["pages"]),
+                page_entries=tuple(
+                    {"pageId": p["page_id"], "pageIndex": p["page_index"], "contentHash": p["content_hash"]}
+                    for p in pages
+                ),
                 outline=tuple(content["outline"]),
                 reading_order=tuple(content["readingOrder"]),
                 pending_alt_text=tuple(content["pendingAltText"]),
@@ -518,7 +578,6 @@ class SqliteStorage:
                 "manifestVersion": manifest.manifest_version,
                 "documentId": manifest.document_id,
                 "redactionVersion": manifest.redaction_version,
-                "pages": list(manifest.page_entries),
                 "outline": list(manifest.outline),
                 "readingOrder": list(manifest.reading_order),
                 "pendingAltText": list(manifest.pending_alt_text),

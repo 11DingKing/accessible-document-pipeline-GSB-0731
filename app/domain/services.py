@@ -19,7 +19,6 @@ from .exceptions import (
     OcrTimeoutError,
 )
 from .models import (
-    MANIFEST_VERSION,
     TERMINAL_STATUSES,
     AttemptStatus,
     Document,
@@ -30,6 +29,7 @@ from .models import (
     PageArtifact,
     PageAttempt,
     PageKind,
+    manifest_version_for,
 )
 from .ports import (
     ClockPort,
@@ -39,7 +39,7 @@ from .ports import (
     StoragePort,
     WorkerHooks,
 )
-from .redaction import redact_text, resolve_redaction_version
+from .redaction import redact_text, resolve_redaction_version, rule_ancestors, rule_delta
 from .structuring import build_page_artifact, page_input_hash, sha256_hex
 
 
@@ -70,6 +70,56 @@ class DocumentService:
         if document is None:
             raise DocumentNotFound(document_id)
         return document
+
+
+class RerunPlanner:
+    """Computes the precise rerun set when redaction rules change.
+
+    A page needs re-processing only if the rule delta between the version
+    that produced its artifact and the target version touches a sensitive
+    type actually present on the page (recorded as matched_types at
+    extraction time). Unchanged pages are reused byte-identically.
+    """
+
+    DONE = "DONE"  # an artifact already exists for the target version
+    REUSE = "REUSE"  # an ancestor artifact is provably unaffected by the delta
+    RERUN = "RERUN"  # must re-extract/re-redact this page
+
+    def __init__(self, storage: StoragePort) -> None:
+        self._storage = storage
+
+    def plan(self, document_id: str, target_version: str) -> list[PagePlan]:
+        target_version = resolve_redaction_version(target_version)
+        document = self._storage.get_document(document_id)
+        if document is None:
+            raise DocumentNotFound(document_id)
+        ancestors = rule_ancestors(target_version)
+        plans: list[PagePlan] = []
+        for page in document.pages:
+            existing = self._storage.get_page_artifact(document_id, page.page_id, target_version)
+            if existing is not None:
+                plans.append(PagePlan(page.page_id, self.DONE, target_version, existing))
+                continue
+            decision = PagePlan(page.page_id, self.RERUN, None, None)
+            for ancestor in ancestors:
+                candidate = self._storage.get_page_artifact(document_id, page.page_id, ancestor)
+                if candidate is None:
+                    continue
+                added, removed = rule_delta(ancestor, target_version)
+                matched = frozenset(candidate.matched_types)
+                if not (matched & added) and not (matched & removed):
+                    decision = PagePlan(page.page_id, self.REUSE, ancestor, candidate)
+                break  # nearest ancestor with an artifact decides
+            plans.append(decision)
+        return plans
+
+
+@dataclass(frozen=True)
+class PagePlan:
+    page_id: str
+    action: str  # RerunPlanner.DONE | REUSE | RERUN
+    from_version: str | None
+    artifact: PageArtifact | None  # the artifact to reuse (REUSE) or skip (DONE)
 
 
 @dataclass(frozen=True)
@@ -114,13 +164,15 @@ class JobService:
             raise JobNotFound(job_id)
         document = self._storage.get_document(job.document_id)
         pages_total = len(document.pages) if document else 0
-        completed = len(self._storage.list_page_artifacts(job.document_id))
-        pending_alt = tuple(self._pending_alt_text(job.document_id))
-        manifest = self._storage.get_manifest(job.document_id)
+        artifacts = self._storage.list_page_artifacts(job.document_id, version=job.redaction_version)
+        pending_alt = tuple(a.page_id for a in artifacts if a.requires_alt_text)
+        manifest = self._storage.get_manifest(
+            job.document_id, version=manifest_version_for(job.redaction_version)
+        )
         return JobView(
             job=job,
             pages_total=pages_total,
-            pages_completed=completed,
+            pages_completed=len(artifacts),
             pending_alt_text=pending_alt,
             manifest_hash=manifest.manifest_hash if manifest else None,
         )
@@ -147,16 +199,16 @@ class JobService:
             raise InvalidJobState("job state changed before retry landed")
         return requeued
 
-    def _pending_alt_text(self, document_id: str) -> list[str]:
-        artifacts = self._storage.list_page_artifacts(document_id)
-        return [a.page_id for a in artifacts if a.requires_alt_text]
-
     def list_attempts(self, job_id: str) -> list[PageAttempt]:
         """Audit ledger of page attempts for one job."""
         job = self._storage.get_job(job_id)
         if job is None:
             raise JobNotFound(job_id)
         return self._storage.list_page_attempts(job.document_id, job_id=job.job_id)
+
+    def rerun_plan(self, document_id: str, target_version: str) -> list[PagePlan]:
+        """The precise rerun set for converting a document to a rules version."""
+        return RerunPlanner(self._storage).plan(document_id, target_version)
 
 
 class Worker:
@@ -209,15 +261,27 @@ class Worker:
         if document is None:
             self._fail(job, f"document {job.document_id} disappeared")
             return
+        # compute the precise rerun set before touching any page
+        plans = {
+            plan.page_id: plan
+            for plan in RerunPlanner(self._storage).plan(document.document_id, job.redaction_version)
+        }
         try:
             for page in document.pages:
                 self._check_cancelled(job)
                 self._renew_lease(job)
                 self._hooks.before_page(job, page)
-                try:
-                    self._process_page(job, page)
-                except (OcrTimeoutError, ConversionError) as exc:
-                    raise type(exc)(f"page {page.page_id}: {exc}") from exc
+                plan = plans[page.page_id]
+                if plan.action is RerunPlanner.DONE:
+                    self._hooks.after_page_saved(job, plan.artifact)
+                elif plan.action is RerunPlanner.REUSE:
+                    adopted = self._storage.adopt_page_artifact(plan.artifact, job.redaction_version)
+                    self._hooks.after_page_saved(job, adopted)
+                else:
+                    try:
+                        self._process_page(job, page)
+                    except (OcrTimeoutError, ConversionError) as exc:
+                        raise type(exc)(f"page {page.page_id}: {exc}") from exc
             self._check_cancelled(job)
             self._hooks.before_publish(job)
             self._publish(job, document)
@@ -227,9 +291,9 @@ class Worker:
             self._fail(job, str(exc))
 
     def _process_page(self, job: Job, page: Page) -> PageArtifact:
-        # a page that already has an artifact is never regenerated,
-        # whichever worker sees it
-        existing = self._storage.get_page_artifact(job.document_id, page.page_id)
+        # a page that already has an artifact for this version is never
+        # regenerated, whichever worker sees it
+        existing = self._storage.get_page_artifact(job.document_id, page.page_id, job.redaction_version)
         if existing is not None:
             self._hooks.after_page_saved(job, existing)
             return existing
@@ -265,7 +329,10 @@ class Worker:
             else:
                 raw_text = converted.text or ""
             redacted = redact_text(raw_text, job.redaction_version)
-            artifact = build_page_artifact(job.document_id, page, redacted)
+            artifact = build_page_artifact(
+                job.document_id, page, redacted,
+                raw_text=raw_text, redaction_version=job.redaction_version,
+            )
         except (OcrTimeoutError, ConversionError) as exc:
             # fenced too: a zombie worker cannot poison the ledger
             self._storage.fail_page_attempt(
@@ -283,7 +350,9 @@ class Worker:
         return stored
 
     def _publish(self, job: Job, document: Document) -> None:
-        artifacts = self._storage.list_page_artifacts(document.document_id)
+        artifacts = self._storage.list_page_artifacts(
+            document.document_id, version=job.redaction_version
+        )
         by_page = {a.page_id: a for a in artifacts}
         if set(by_page) != {p.page_id for p in document.pages}:
             raise RuntimeError("all pages must have artifacts before publishing")
@@ -297,8 +366,9 @@ class Worker:
         )
         reading_order = tuple(b.block_id for a in ordered for b in a.blocks)
         pending_alt = tuple(a.page_id for a in ordered if a.requires_alt_text)
+        manifest_version = manifest_version_for(job.redaction_version)
         content = {
-            "manifestVersion": MANIFEST_VERSION,
+            "manifestVersion": manifest_version,
             "documentId": document.document_id,
             "redactionVersion": job.redaction_version,
             "pages": [
@@ -312,7 +382,7 @@ class Worker:
         manifest = Manifest(
             manifest_id=_new_id("mfst"),
             document_id=document.document_id,
-            manifest_version=MANIFEST_VERSION,
+            manifest_version=manifest_version,
             redaction_version=job.redaction_version,
             page_entries=content["pages"],
             outline=outline,
