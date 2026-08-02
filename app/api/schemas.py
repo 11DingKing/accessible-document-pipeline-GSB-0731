@@ -1,0 +1,51 @@
+"""HTTP request/response schemas (API layer only)."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class PageSpec(BaseModel):
+    pageId: str
+    kind: str = Field(pattern="^(TEXT|SCAN)$")
+
+
+class CreateDocumentRequest(BaseModel):
+    documentId: str
+    pages: list[PageSpec]
+
+
+class DocumentResponse(BaseModel):
+    documentId: str
+    pages: list[dict]
+
+
+class CreateJobRequest(BaseModel):
+    documentId: str
+    redactionVersion: str | None = None
+
+
+class JobResponse(BaseModel):
+    jobId: str
+    documentId: str
+    status: str
+    redactionVersion: str
+    attempts: int
+    pagesTotal: int
+    pagesCompleted: int
+    pendingAltText: list[str]
+    error: str | None
+    manifestHash: str | None
+
+
+class ManifestResponse(BaseModel):
+    manifestId: str
+    documentId: str
+    manifestVersion: str
+    redactionVersion: str
+    manifestHash: str
+    pages: list[dict]
+    outline: list[dict]
+    readingOrder: list[str]
+    pendingAltText: list[str]
+    publishedAt: float
