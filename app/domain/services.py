@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from .exceptions import (
+    ArtifactConflict,
     ConversionError,
     DocumentNotFound,
     InvalidJobState,
@@ -281,14 +282,19 @@ class Worker:
             self._hooks.after_page_saved(job.job_id, page.page_id)
             return
         input_hash = page_input_hash(page, job.redaction_version, job.attempts)
-        attempt = self._storage.begin_page_attempt(
-            job.job_id,
-            page.page_id,
-            self.worker_id,
-            job.attempts,
-            input_hash,
-            self._clock.now(),
-        )
+        try:
+            attempt = self._storage.begin_page_attempt(
+                job.job_id,
+                page.page_id,
+                self.worker_id,
+                job.attempts,
+                input_hash,
+                self._clock.now(),
+            )
+        except ArtifactConflict as exc:
+            # The fence refused to open an attempt: we no longer hold the lease
+            # (job cancelled or taken over). Stop; the new owner drives the outcome.
+            raise LeaseLost(str(exc)) from exc
         self._hooks.after_attempt_started(job.job_id, page.page_id)
         try:
             converted = self._converter.convert_page(job.document_id, page)
