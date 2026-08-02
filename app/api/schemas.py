@@ -31,6 +31,8 @@ class JobResponse(BaseModel):
     status: str
     redactionVersion: str
     attempts: int
+    workerId: str | None
+    leaseExpiresAt: float | None
     pagesTotal: int
     pagesCompleted: int
     pendingAltText: list[str]

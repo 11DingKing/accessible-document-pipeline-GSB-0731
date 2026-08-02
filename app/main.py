@@ -48,6 +48,7 @@ def build_container(
 
     converter = FakeConverter()
     ocr = FakeOcr()
+    renew_before_seconds = 10.0
     path = Path(materials_path) if materials_path else _DEFAULT_MATERIALS
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -57,9 +58,14 @@ def build_container(
             documents.register_document(
                 doc["documentId"], [(p["pageId"], p["kind"]) for p in doc["pages"]]
             )
-        lease_seconds = float(data.get("lease", {}).get("durationSeconds", lease_seconds))
+        lease = data.get("lease", {})
+        lease_seconds = float(lease.get("durationSeconds", lease_seconds))
+        renew_before_seconds = float(lease.get("renewBeforeSeconds", renew_before_seconds))
 
-    worker = Worker(storage, converter, ocr, clock, worker_id, lease_seconds=lease_seconds)
+    worker = Worker(
+        storage, converter, ocr, clock, worker_id,
+        lease_seconds=lease_seconds, renew_before_seconds=renew_before_seconds,
+    )
     return AppContainer(storage=storage, documents=documents, jobs=jobs, worker=worker)
 
 

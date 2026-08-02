@@ -39,6 +39,8 @@ def _job_response(view: JobView) -> JobResponse:
         status=str(view.job.status),
         redactionVersion=view.job.redaction_version,
         attempts=view.job.attempts,
+        workerId=view.job.worker_id,
+        leaseExpiresAt=view.job.lease_expires_at,
         pagesTotal=view.pages_total,
         pagesCompleted=view.pages_completed,
         pendingAltText=list(view.pending_alt_text),

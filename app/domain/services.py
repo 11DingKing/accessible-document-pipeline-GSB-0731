@@ -226,6 +226,7 @@ class Worker:
         clock: ClockPort,
         worker_id: str,
         lease_seconds: float = 30.0,
+        renew_before_seconds: float = 10.0,
         hooks: WorkerHooks | None = None,
     ) -> None:
         self._storage = storage
@@ -234,6 +235,7 @@ class Worker:
         self._clock = clock
         self.worker_id = worker_id
         self._lease_seconds = lease_seconds
+        self._renew_before = renew_before_seconds
         self._hooks = hooks or NoopWorkerHooks()
 
     def run_until_idle(self) -> int:
@@ -269,7 +271,7 @@ class Worker:
         try:
             for page in document.pages:
                 self._check_cancelled(job)
-                self._renew_lease(job)
+                self._maybe_renew_lease(job)
                 self._hooks.before_page(job, page)
                 plan = plans[page.page_id]
                 if plan.action is RerunPlanner.DONE:
@@ -283,6 +285,7 @@ class Worker:
                     except (OcrTimeoutError, ConversionError) as exc:
                         raise type(exc)(f"page {page.page_id}: {exc}") from exc
             self._check_cancelled(job)
+            self._maybe_renew_lease(job)  # hold a valid lease into the publish
             self._hooks.before_publish(job)
             self._publish(job, document)
         except (JobCancelled, LeaseLost):
@@ -402,12 +405,27 @@ class Worker:
         if current is None or current.status is JobStatus.CANCELLED:
             raise JobCancelled(job.job_id)
 
-    def _renew_lease(self, job: Job) -> None:
-        ok = self._storage.renew_lease(
+    def _maybe_renew_lease(self, job: Job) -> None:
+        """Renew when the remaining lease drops below the renew-before window.
+
+        Always verifies ownership first: if the lease expired and another
+        worker took over, this worker learns it here and stops."""
+        current = self._storage.get_job(job.job_id)
+        if (
+            current is None
+            or current.status is not JobStatus.RUNNING
+            or current.worker_id != self.worker_id
+        ):
+            raise LeaseLost(job.job_id)
+        remaining = (current.lease_expires_at or 0.0) - self._clock.now()
+        if remaining < self._renew_before:
+            if not self._renew_lease(job):
+                raise LeaseLost(job.job_id)
+
+    def _renew_lease(self, job: Job) -> bool:
+        return self._storage.renew_lease(
             job.job_id, self.worker_id, self._clock.now() + self._lease_seconds
         )
-        if not ok:
-            raise LeaseLost(job.job_id)
 
     def _fail(self, job: Job, error: str) -> None:
         self._storage.mark_job_failed(job.job_id, self.worker_id, error, self._clock.now())

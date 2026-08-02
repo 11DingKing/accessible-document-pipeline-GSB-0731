@@ -64,16 +64,30 @@ def page_input_hash(
 
 
 def artifact_content(artifact: PageArtifact) -> dict:
-    """The canonical content a page artifact's hash covers."""
+    """The full persisted content, including provenance metadata."""
+    return {
+        **artifact_hash_content(artifact),
+        "redactionVersion": artifact.redaction_version,
+        "matchedTypes": list(artifact.matched_types),
+    }
+
+
+def artifact_hash_content(artifact: PageArtifact) -> dict:
+    """The content a page artifact's hash covers.
+
+    Provenance (which rules version produced it, which types matched) is
+    stored but NOT hashed: a reused R1 artifact and a freshly produced R2
+    artifact for the same page are the same page, so concurrent schedules
+    must converge on one hash. The redaction effect itself is still covered
+    because it changes the blocks; the source hash ties it to the input.
+    """
     return {
         "documentId": artifact.document_id,
         "pageId": artifact.page_id,
         "pageIndex": artifact.page_index,
         "kind": str(artifact.kind),
         "requiresAltText": artifact.requires_alt_text,
-        "redactionVersion": artifact.redaction_version,
         "sourceHash": artifact.source_hash,
-        "matchedTypes": list(artifact.matched_types),
         "blocks": [
             {"blockId": b.block_id, "kind": b.kind, "text": b.text, "level": b.level}
             for b in artifact.blocks
@@ -103,5 +117,5 @@ def build_page_artifact(
         matched_types=scan_sensitive_types(raw_text),
     )
     return PageArtifact(
-        **{**artifact.__dict__, "content_hash": sha256_hex(artifact_content(artifact))}
+        **{**artifact.__dict__, "content_hash": sha256_hex(artifact_hash_content(artifact))}
     )

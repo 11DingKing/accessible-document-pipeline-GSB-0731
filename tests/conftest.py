@@ -56,10 +56,16 @@ class Env:
                 doc["documentId"], [(p["pageId"], p["kind"]) for p in doc["pages"]]
             )
 
-    def worker(self, worker_id: str = "worker-1", hooks=None, lease_seconds: float = 30.0) -> Worker:
+    def worker(
+        self,
+        worker_id: str = "worker-1",
+        hooks=None,
+        lease_seconds: float = 30.0,
+        renew_before_seconds: float = 10.0,
+    ) -> Worker:
         return Worker(
             self.storage, self.converter, self.ocr, self.clock,
-            worker_id, lease_seconds, hooks,
+            worker_id, lease_seconds, renew_before_seconds, hooks,
         )
 
     def submit(self, document_id: str, redaction_version: str | None = None):
