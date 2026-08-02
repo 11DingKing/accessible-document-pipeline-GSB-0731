@@ -14,6 +14,7 @@ from app.domain.exceptions import (
 from app.domain.services import JobView
 
 from .schemas import (
+    AttemptResponse,
     CreateDocumentRequest,
     CreateJobRequest,
     DocumentResponse,
@@ -114,6 +115,31 @@ def retry_job(job_id: str, request: Request) -> JobResponse:
     except InvalidJobState as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     return _job_response(service.get_view(job_id))
+
+
+@router.get("/jobs/{job_id}/attempts", response_model=list[AttemptResponse])
+def list_attempts(job_id: str, request: Request) -> list[AttemptResponse]:
+    service = _container(request).jobs
+    try:
+        attempts = service.list_attempts(job_id)
+    except JobNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    return [
+        AttemptResponse(
+            attemptId=a.attempt_id,
+            jobId=a.job_id,
+            pageId=a.page_id,
+            workerId=a.worker_id,
+            ordinal=a.ordinal,
+            jobRunEpoch=a.job_run_epoch,
+            inputHash=a.input_hash,
+            status=str(a.status),
+            error=a.error,
+            startedAt=a.started_at,
+            finishedAt=a.finished_at,
+        )
+        for a in attempts
+    ]
 
 
 @router.get("/documents/{document_id}/manifest", response_model=ManifestResponse)

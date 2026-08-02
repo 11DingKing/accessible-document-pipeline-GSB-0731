@@ -14,6 +14,7 @@ import pytest
 from app.adapters.clock import MutableClock
 from app.adapters.fakes import FakeConverter, FakeOcr
 from app.adapters.sqlite_storage import SqliteStorage
+from app.domain.ports import NoopWorkerHooks
 from app.domain.services import DocumentService, JobService, Worker
 
 MATERIALS_PATH = Path(__file__).resolve().parent.parent / "materials" / "document-jobs.json"
@@ -103,17 +104,11 @@ class SimulatedCrash(Exception):
     """Abrupt worker crash: the job is left RUNNING with its lease."""
 
 
-class CrashBeforePublish:
+class CrashBeforePublish(NoopWorkerHooks):
     """Crashes the worker the first time it is about to publish."""
 
     def __init__(self) -> None:
         self.fired = False
-
-    def before_page(self, job, page) -> None:
-        return None
-
-    def after_page_saved(self, job, artifact) -> None:
-        return None
 
     def before_publish(self, job) -> None:
         if not self.fired:
@@ -121,43 +116,43 @@ class CrashBeforePublish:
             raise SimulatedCrash("crashed right before manifest publish")
 
 
-class CrashAfterPages:
+class CrashAfterPages(NoopWorkerHooks):
     """Crashes the worker after N page artifacts have been saved."""
 
     def __init__(self, n: int) -> None:
         self._n = n
         self._count = 0
 
-    def before_page(self, job, page) -> None:
-        return None
-
     def after_page_saved(self, job, artifact) -> None:
         self._count += 1
         if self._count == self._n:
             raise SimulatedCrash(f"crashed after {self._n} pages")
 
-    def before_publish(self, job) -> None:
-        return None
+
+class CrashOnAttemptStart(NoopWorkerHooks):
+    """Crashes the worker right after the attempt for ``page_id`` begins —
+    the attempt stays STARTED and no artifact is written (stalled mid-OCR)."""
+
+    def __init__(self, page_id: str) -> None:
+        self._page_id = page_id
+
+    def after_attempt_started(self, job, attempt) -> None:
+        if attempt.page_id == self._page_id:
+            raise SimulatedCrash(f"stalled during page {self._page_id}")
 
 
-class CancelBeforePublish:
+class CancelBeforePublish(NoopWorkerHooks):
     """Cancels the job inside the publish window (cancel/publish race)."""
 
     def __init__(self, jobs: JobService, job_id: str) -> None:
         self._jobs = jobs
         self._job_id = job_id
 
-    def before_page(self, job, page) -> None:
-        return None
-
-    def after_page_saved(self, job, artifact) -> None:
-        return None
-
     def before_publish(self, job) -> None:
         self._jobs.cancel(self._job_id)
 
 
-class CancelAfterFirstPage:
+class CancelAfterFirstPage(NoopWorkerHooks):
     """Cancels the job while the worker is between pages."""
 
     def __init__(self, jobs: JobService, job_id: str) -> None:
@@ -165,19 +160,13 @@ class CancelAfterFirstPage:
         self._job_id = job_id
         self._fired = False
 
-    def before_page(self, job, page) -> None:
-        return None
-
     def after_page_saved(self, job, artifact) -> None:
         if not self._fired:
             self._fired = True
             self._jobs.cancel(self._job_id)
 
-    def before_publish(self, job) -> None:
-        return None
 
-
-class TakeoverAfterFirstPage:
+class TakeoverAfterFirstPage(NoopWorkerHooks):
     """Simulates a stalled worker: expires the lease and lets a second
     worker claim and finish the job while the first one is still 'running'."""
 
@@ -186,9 +175,6 @@ class TakeoverAfterFirstPage:
         self._takeover_id = takeover_worker_id
         self._fired = False
 
-    def before_page(self, job, page) -> None:
-        return None
-
     def after_page_saved(self, job, artifact) -> None:
         if self._fired:
             return
@@ -196,21 +182,12 @@ class TakeoverAfterFirstPage:
         self._env.clock.advance(31)  # let the 30s lease expire
         self._env.worker(self._takeover_id).run_until_idle()
 
-    def before_publish(self, job) -> None:
-        return None
 
-
-class BarrierBeforePublish:
+class BarrierBeforePublish(NoopWorkerHooks):
     """Holds two workers at the publish point so they publish concurrently."""
 
     def __init__(self, barrier) -> None:
         self._barrier = barrier
-
-    def before_page(self, job, page) -> None:
-        return None
-
-    def after_page_saved(self, job, artifact) -> None:
-        return None
 
     def before_publish(self, job) -> None:
         self._barrier.wait(timeout=15)

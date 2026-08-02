@@ -38,6 +38,20 @@ class JobResponse(BaseModel):
     manifestHash: str | None
 
 
+class AttemptResponse(BaseModel):
+    attemptId: str
+    jobId: str
+    pageId: str
+    workerId: str
+    ordinal: int
+    jobRunEpoch: int
+    inputHash: str
+    status: str
+    error: str | None
+    startedAt: float
+    finishedAt: float | None
+
+
 class ManifestResponse(BaseModel):
     manifestId: str
     documentId: str

@@ -17,6 +17,7 @@ import threading
 
 from app.domain.exceptions import ArtifactConflict, DuplicateDocument
 from app.domain.models import (
+    AttemptStatus,
     Block,
     Document,
     Job,
@@ -24,9 +25,10 @@ from app.domain.models import (
     Manifest,
     Page,
     PageArtifact,
+    PageAttempt,
     PageKind,
 )
-from app.domain.ports import PublishOutcome
+from app.domain.ports import AttemptOutcome, PublishOutcome
 from app.domain.structuring import canonical_json
 
 _SCHEMA = """
@@ -60,6 +62,20 @@ CREATE TABLE IF NOT EXISTS page_artifacts (
     content_json  TEXT NOT NULL,
     content_hash  TEXT NOT NULL,
     PRIMARY KEY (document_id, page_id)
+);
+CREATE TABLE IF NOT EXISTS page_attempts (
+    attempt_id     TEXT PRIMARY KEY,
+    job_id         TEXT NOT NULL,
+    document_id    TEXT NOT NULL,
+    page_id        TEXT NOT NULL,
+    worker_id      TEXT NOT NULL,
+    ordinal        INTEGER NOT NULL,
+    job_run_epoch  INTEGER NOT NULL,
+    input_hash     TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    error          TEXT,
+    started_at     REAL NOT NULL,
+    finished_at    REAL
 );
 CREATE TABLE IF NOT EXISTS manifests (
     manifest_id   TEXT PRIMARY KEY,
@@ -245,36 +261,178 @@ class SqliteStorage:
             ).fetchall()
             return [self._row_to_artifact(r) for r in rows]
 
-    def save_page_artifact(self, artifact: PageArtifact) -> PageArtifact:
+    # -- page attempts (fenced ledger) ----------------------------------------
+
+    def begin_page_attempt(self, attempt: PageAttempt, now: float) -> PageAttempt | None:
         with self._lock, self._conn:
-            existing = self.get_page_artifact(artifact.document_id, artifact.page_id)
-            if existing is not None:
-                if existing.content_hash != artifact.content_hash:
-                    raise ArtifactConflict(
-                        f"page {artifact.page_id} already has artifact with different content"
-                    )
-                return existing
-            content = {
-                "documentId": artifact.document_id,
-                "pageId": artifact.page_id,
-                "pageIndex": artifact.page_index,
-                "kind": str(artifact.kind),
-                "requiresAltText": artifact.requires_alt_text,
-                "blocks": [
-                    {"blockId": b.block_id, "kind": b.kind, "text": b.text, "level": b.level}
-                    for b in artifact.blocks
-                ],
-            }
+            job = self.get_job(attempt.job_id)
+            if not self._holds_lease(job, attempt.worker_id, now):
+                return None
+            ordinal = self._conn.execute(
+                "SELECT COALESCE(MAX(ordinal), 0) + 1 AS n FROM page_attempts "
+                "WHERE document_id = ? AND page_id = ?",
+                (attempt.document_id, attempt.page_id),
+            ).fetchone()["n"]
+            started = PageAttempt(
+                attempt_id=attempt.attempt_id,
+                job_id=attempt.job_id,
+                document_id=attempt.document_id,
+                page_id=attempt.page_id,
+                worker_id=attempt.worker_id,
+                ordinal=ordinal,
+                job_run_epoch=attempt.job_run_epoch,
+                input_hash=attempt.input_hash,
+                status=AttemptStatus.STARTED,
+                error=None,
+                started_at=attempt.started_at,
+                finished_at=None,
+            )
             self._conn.execute(
-                """INSERT INTO page_artifacts
-                   (document_id, page_id, page_index, kind, content_json, content_hash)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO page_attempts
+                   (attempt_id, job_id, document_id, page_id, worker_id, ordinal,
+                    job_run_epoch, input_hash, status, error, started_at, finished_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)""",
                 (
-                    artifact.document_id, artifact.page_id, artifact.page_index,
-                    str(artifact.kind), canonical_json(content), artifact.content_hash,
+                    started.attempt_id, started.job_id, started.document_id, started.page_id,
+                    started.worker_id, started.ordinal, started.job_run_epoch,
+                    started.input_hash, str(AttemptStatus.STARTED), started.started_at,
                 ),
             )
-            return artifact
+            return started
+
+    def complete_page_attempt(
+        self, attempt_id: str, worker_id: str, input_hash: str, artifact: PageArtifact, now: float
+    ) -> AttemptOutcome:
+        with self._lock, self._conn:
+            attempt, rejection = self._fenced_attempt(attempt_id, worker_id, input_hash, now)
+            if rejection is not None:
+                return rejection
+            stored = self._insert_artifact(artifact)
+            closed = self._close_attempt(attempt, AttemptStatus.SUCCEEDED, None, now)
+            return AttemptOutcome(status="SUCCEEDED", attempt=closed, artifact=stored)
+
+    def fail_page_attempt(
+        self, attempt_id: str, worker_id: str, input_hash: str, error: str, now: float
+    ) -> AttemptOutcome:
+        with self._lock, self._conn:
+            attempt, rejection = self._fenced_attempt(attempt_id, worker_id, input_hash, now)
+            if rejection is not None:
+                return rejection
+            closed = self._close_attempt(attempt, AttemptStatus.FAILED, error, now)
+            return AttemptOutcome(status="FAILED", attempt=closed, reason=error)
+
+    def _fenced_attempt(
+        self, attempt_id: str, worker_id: str, input_hash: str, now: float
+    ) -> tuple[PageAttempt | None, AttemptOutcome | None]:
+        """Validate fencing for a completion. Never mutates stored artifacts;
+        a still-open late attempt is marked REJECTED so the refusal is auditable."""
+        attempt = self._get_attempt(attempt_id)
+        if attempt is None:
+            return None, AttemptOutcome(status="REJECTED", reason="UNKNOWN_ATTEMPT")
+        if attempt.status is not AttemptStatus.STARTED:
+            return attempt, AttemptOutcome(
+                status="REJECTED", attempt=attempt, reason="ATTEMPT_CLOSED"
+            )
+        job = self.get_job(attempt.job_id)
+        reason: str | None = None
+        if not self._holds_lease(job, worker_id, now) or attempt.worker_id != worker_id:
+            reason = "LEASE_LOST"
+        elif attempt.job_run_epoch != job.attempts:
+            reason = "STALE_INPUT"
+        elif attempt.input_hash != input_hash:
+            reason = "INPUT_MISMATCH"
+        if reason is not None:
+            rejected = self._close_attempt(attempt, AttemptStatus.REJECTED, reason, now)
+            return rejected, AttemptOutcome(status="REJECTED", attempt=rejected, reason=reason)
+        return attempt, None
+
+    @staticmethod
+    def _holds_lease(job: Job | None, worker_id: str, now: float) -> bool:
+        return (
+            job is not None
+            and job.status is JobStatus.RUNNING
+            and job.worker_id == worker_id
+            and job.lease_expires_at is not None
+            and job.lease_expires_at > now
+        )
+
+    def _get_attempt(self, attempt_id: str) -> PageAttempt | None:
+        row = self._conn.execute(
+            "SELECT * FROM page_attempts WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+        return self._row_to_attempt(row) if row else None
+
+    def _close_attempt(
+        self, attempt: PageAttempt, status: AttemptStatus, error: str | None, now: float
+    ) -> PageAttempt:
+        self._conn.execute(
+            "UPDATE page_attempts SET status = ?, error = ?, finished_at = ? WHERE attempt_id = ?",
+            (str(status), error, now, attempt.attempt_id),
+        )
+        closed = self._get_attempt(attempt.attempt_id)
+        assert closed is not None
+        return closed
+
+    def list_page_attempts(self, document_id: str, job_id: str | None = None) -> list[PageAttempt]:
+        with self._lock:
+            if job_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM page_attempts WHERE document_id = ? ORDER BY rowid",
+                    (document_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM page_attempts WHERE document_id = ? AND job_id = ? ORDER BY rowid",
+                    (document_id, job_id),
+                ).fetchall()
+            return [self._row_to_attempt(r) for r in rows]
+
+    def _row_to_attempt(self, row: sqlite3.Row) -> PageAttempt:
+        return PageAttempt(
+            attempt_id=row["attempt_id"],
+            job_id=row["job_id"],
+            document_id=row["document_id"],
+            page_id=row["page_id"],
+            worker_id=row["worker_id"],
+            ordinal=row["ordinal"],
+            job_run_epoch=row["job_run_epoch"],
+            input_hash=row["input_hash"],
+            status=AttemptStatus(row["status"]),
+            error=row["error"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def _insert_artifact(self, artifact: PageArtifact) -> PageArtifact:
+        """Idempotent insert keyed by (document_id, page_id); call inside a tx."""
+        existing = self.get_page_artifact(artifact.document_id, artifact.page_id)
+        if existing is not None:
+            if existing.content_hash != artifact.content_hash:
+                raise ArtifactConflict(
+                    f"page {artifact.page_id} already has artifact with different content"
+                )
+            return existing
+        content = {
+            "documentId": artifact.document_id,
+            "pageId": artifact.page_id,
+            "pageIndex": artifact.page_index,
+            "kind": str(artifact.kind),
+            "requiresAltText": artifact.requires_alt_text,
+            "blocks": [
+                {"blockId": b.block_id, "kind": b.kind, "text": b.text, "level": b.level}
+                for b in artifact.blocks
+            ],
+        }
+        self._conn.execute(
+            """INSERT INTO page_artifacts
+               (document_id, page_id, page_index, kind, content_json, content_hash)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                artifact.document_id, artifact.page_id, artifact.page_index,
+                str(artifact.kind), canonical_json(content), artifact.content_hash,
+            ),
+        )
+        return artifact
 
     def _row_to_artifact(self, row: sqlite3.Row) -> PageArtifact:
         content = json.loads(row["content_json"])

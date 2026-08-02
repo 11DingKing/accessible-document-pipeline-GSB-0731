@@ -41,6 +41,27 @@ def sha256_hex(data: object) -> str:
     return hashlib.sha256(canonical_json(data).encode("utf-8")).hexdigest()
 
 
+def page_input_hash(
+    job_id: str, job_run_epoch: int, document_id: str, page: Page, redaction_version: str
+) -> str:
+    """Hash of everything a page attempt depends on.
+
+    Includes the job run epoch, so after a re-claim or retry the inputs of
+    any older attempt are provably stale.
+    """
+    return sha256_hex(
+        {
+            "jobId": job_id,
+            "jobRunEpoch": job_run_epoch,
+            "documentId": document_id,
+            "pageId": page.page_id,
+            "pageIndex": page.page_index,
+            "kind": str(page.kind),
+            "redactionVersion": redaction_version,
+        }
+    )
+
+
 def build_page_artifact(document_id: str, page: Page, redacted_text: str) -> PageArtifact:
     """Build a page artifact whose hash depends only on its content."""
     blocks = blocks_from_text(page.page_id, redacted_text)

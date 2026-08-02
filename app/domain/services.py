@@ -21,12 +21,14 @@ from .exceptions import (
 from .models import (
     MANIFEST_VERSION,
     TERMINAL_STATUSES,
+    AttemptStatus,
     Document,
     Job,
     JobStatus,
     Manifest,
     Page,
     PageArtifact,
+    PageAttempt,
     PageKind,
 )
 from .ports import (
@@ -38,7 +40,7 @@ from .ports import (
     WorkerHooks,
 )
 from .redaction import redact_text, resolve_redaction_version
-from .structuring import build_page_artifact, sha256_hex
+from .structuring import build_page_artifact, page_input_hash, sha256_hex
 
 
 def _new_id(prefix: str) -> str:
@@ -149,6 +151,13 @@ class JobService:
         artifacts = self._storage.list_page_artifacts(document_id)
         return [a.page_id for a in artifacts if a.requires_alt_text]
 
+    def list_attempts(self, job_id: str) -> list[PageAttempt]:
+        """Audit ledger of page attempts for one job."""
+        job = self._storage.get_job(job_id)
+        if job is None:
+            raise JobNotFound(job_id)
+        return self._storage.list_page_attempts(job.document_id, job_id=job.job_id)
+
 
 class Worker:
     """Claims leased jobs and converts documents page by page.
@@ -218,18 +227,58 @@ class Worker:
             self._fail(job, str(exc))
 
     def _process_page(self, job: Job, page: Page) -> PageArtifact:
+        # a page that already has an artifact is never regenerated,
+        # whichever worker sees it
         existing = self._storage.get_page_artifact(job.document_id, page.page_id)
         if existing is not None:
             self._hooks.after_page_saved(job, existing)
             return existing
-        converted = self._converter.convert_page(job.document_id, page)
-        if page.kind is PageKind.SCAN:
-            raw_text = self._ocr.recognize(converted.image_ref or page.page_id)
-        else:
-            raw_text = converted.text or ""
-        redacted = redact_text(raw_text, job.redaction_version)
-        artifact = build_page_artifact(job.document_id, page, redacted)
-        stored = self._storage.save_page_artifact(artifact)
+
+        input_hash = page_input_hash(
+            job.job_id, job.attempts, job.document_id, page, job.redaction_version
+        )
+        attempt = self._storage.begin_page_attempt(
+            PageAttempt(
+                attempt_id=_new_id("att"),
+                job_id=job.job_id,
+                document_id=job.document_id,
+                page_id=page.page_id,
+                worker_id=self.worker_id,
+                ordinal=0,  # assigned by storage
+                job_run_epoch=job.attempts,
+                input_hash=input_hash,
+                status=AttemptStatus.STARTED,
+                error=None,
+                started_at=self._clock.now(),
+                finished_at=None,
+            ),
+            self._clock.now(),
+        )
+        if attempt is None:
+            raise LeaseLost(job.job_id)
+        self._hooks.after_attempt_started(job, attempt)
+
+        try:
+            converted = self._converter.convert_page(job.document_id, page)
+            if page.kind is PageKind.SCAN:
+                raw_text = self._ocr.recognize(converted.image_ref or page.page_id)
+            else:
+                raw_text = converted.text or ""
+            redacted = redact_text(raw_text, job.redaction_version)
+            artifact = build_page_artifact(job.document_id, page, redacted)
+        except (OcrTimeoutError, ConversionError) as exc:
+            # fenced too: a zombie worker cannot poison the ledger
+            self._storage.fail_page_attempt(
+                attempt.attempt_id, self.worker_id, input_hash, str(exc), self._clock.now()
+            )
+            raise
+
+        outcome = self._storage.complete_page_attempt(
+            attempt.attempt_id, self.worker_id, input_hash, artifact, self._clock.now()
+        )
+        if outcome.status == "REJECTED":
+            raise LeaseLost(f"{job.job_id}: attempt {attempt.attempt_id} rejected ({outcome.reason})")
+        stored = outcome.artifact or artifact
         self._hooks.after_page_saved(job, stored)
         return stored
 

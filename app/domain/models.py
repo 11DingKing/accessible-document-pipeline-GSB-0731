@@ -27,6 +27,36 @@ class JobStatus(StrEnum):
 TERMINAL_STATUSES = {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}
 
 
+class AttemptStatus(StrEnum):
+    STARTED = "STARTED"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    REJECTED = "REJECTED"  # late write refused by fencing (lease / stale input)
+
+
+@dataclass(frozen=True)
+class PageAttempt:
+    """Audit record of one attempt to convert a page.
+
+    Carries the fencing data: which worker owns it, which job run epoch it
+    belongs to, and the hash of its inputs. A late completion is rejected
+    when any of these no longer matches current state.
+    """
+
+    attempt_id: str
+    job_id: str
+    document_id: str
+    page_id: str
+    worker_id: str
+    ordinal: int  # per (document_id, page_id), monotonically increasing
+    job_run_epoch: int  # job.attempts at begin; stale after re-claim/retry
+    input_hash: str
+    status: AttemptStatus
+    error: str | None
+    started_at: float
+    finished_at: float | None
+
+
 @dataclass(frozen=True)
 class Page:
     page_id: str

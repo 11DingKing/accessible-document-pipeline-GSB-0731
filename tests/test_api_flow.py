@@ -111,3 +111,27 @@ def test_retry_only_allowed_from_failed(client):
     assert final["status"] == "SUCCEEDED"
     assert final["attempts"] == 2
     assert client.post(f"/jobs/{job['jobId']}/retry").status_code == 409
+
+
+def test_attempts_endpoint_exposes_ledger(client):
+    assert client.get("/jobs/job-nope/attempts").status_code == 404
+
+    job = client.post("/jobs", json={"documentId": "DOC-11"}).json()
+    container = client.app.state.container
+    container.worker.run_until_idle()  # P-11-2 OCR timeout -> FAILED
+    client.post(f"/jobs/{job['jobId']}/retry")
+    container.worker.run_until_idle()  # succeeds
+
+    attempts = client.get(f"/jobs/{job['jobId']}/attempts")
+    assert attempts.status_code == 200
+    p112 = [a for a in attempts.json() if a["pageId"] == "P-11-2"]
+    assert [(a["ordinal"], a["status"], a["jobRunEpoch"]) for a in p112] == [
+        (1, "FAILED", 1),
+        (2, "SUCCEEDED", 2),
+    ]
+    for a in p112:
+        assert a["attemptId"].startswith("att-")
+        assert a["workerId"] == "api-worker"
+        assert len(a["inputHash"]) == 64
+    assert "OCR timed out" in p112[0]["error"]
+    assert p112[0]["inputHash"] != p112[1]["inputHash"]

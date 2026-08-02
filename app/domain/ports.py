@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from .models import Document, Job, Manifest, Page, PageArtifact, PageKind
+from .models import Document, Job, Manifest, Page, PageArtifact, PageAttempt, PageKind
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,21 @@ class PublishOutcome:
     manifest: Manifest | None = None
 
 
+@dataclass(frozen=True)
+class AttemptOutcome:
+    """Result of a fenced page-attempt completion.
+
+    status "REJECTED" means a late write was refused; reason is one of
+    "UNKNOWN_ATTEMPT" | "ATTEMPT_CLOSED" | "LEASE_LOST" | "STALE_INPUT" |
+    "INPUT_MISMATCH". Rejections never touch the stored artifact.
+    """
+
+    status: str  # "SUCCEEDED" | "FAILED" | "REJECTED"
+    attempt: PageAttempt | None = None
+    artifact: PageArtifact | None = None
+    reason: str | None = None
+
+
 @runtime_checkable
 class StoragePort(Protocol):
     """Persistence port. All multi-step writes must be atomic.
@@ -93,12 +108,40 @@ class StoragePort(Protocol):
     # page artifacts
     def get_page_artifact(self, document_id: str, page_id: str) -> PageArtifact | None: ...
     def list_page_artifacts(self, document_id: str) -> list[PageArtifact]: ...
-    def save_page_artifact(self, artifact: PageArtifact) -> PageArtifact:
-        """Idempotent insert keyed by (document_id, page_id).
 
-        Returns the stored artifact. Raises ArtifactConflict if an artifact
-        with different content already exists for the same page."""
+    # page attempts (audit ledger with fencing)
+    def begin_page_attempt(
+        self,
+        attempt: PageAttempt,
+        now: float,
+    ) -> PageAttempt | None:
+        """Record a STARTED attempt. Fenced: returns None unless the job is
+        RUNNING, owned by attempt.worker_id, and holding a valid lease."""
         ...
+    def complete_page_attempt(
+        self,
+        attempt_id: str,
+        worker_id: str,
+        input_hash: str,
+        artifact: PageArtifact,
+        now: float,
+    ) -> AttemptOutcome:
+        """Atomically store the artifact and close the attempt — only if the
+        attempt is still STARTED, the worker still owns a valid lease on the
+        job, the job run epoch is unchanged, and the input hash matches.
+        Otherwise the late write is rejected and the artifact left untouched."""
+        ...
+    def fail_page_attempt(
+        self,
+        attempt_id: str,
+        worker_id: str,
+        input_hash: str,
+        error: str,
+        now: float,
+    ) -> AttemptOutcome:
+        """Record a failed attempt (e.g. OCR timeout), with the same fencing."""
+        ...
+    def list_page_attempts(self, document_id: str, job_id: str | None = None) -> list[PageAttempt]: ...
 
     # manifest
     def publish_manifest(self, job_id: str, worker_id: str, manifest: Manifest) -> PublishOutcome:
@@ -122,12 +165,16 @@ class WorkerHooks(Protocol):
     """
 
     def before_page(self, job: Job, page: Page) -> None: ...
+    def after_attempt_started(self, job: Job, attempt: PageAttempt) -> None: ...
     def after_page_saved(self, job: Job, artifact: PageArtifact) -> None: ...
     def before_publish(self, job: Job) -> None: ...
 
 
 class NoopWorkerHooks:
     def before_page(self, job: Job, page: Page) -> None:  # noqa: D102
+        return None
+
+    def after_attempt_started(self, job: Job, attempt: PageAttempt) -> None:  # noqa: D102
         return None
 
     def after_page_saved(self, job: Job, artifact: PageArtifact) -> None:  # noqa: D102
