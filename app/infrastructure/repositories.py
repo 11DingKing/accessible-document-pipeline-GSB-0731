@@ -15,14 +15,15 @@ class SQLiteJobRepository:
         self.db.execute(
             """
             INSERT INTO jobs (job_id, document_id, status, redaction_version,
-                              cancel_requested, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                              target_redaction_version, cancel_requested, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job["job_id"],
                 job["document_id"],
                 job["status"],
                 job["redaction_version"],
+                job.get("target_redaction_version"),
                 1 if job.get("cancel_requested") else 0,
                 job["created_at"],
                 job["updated_at"],
@@ -158,6 +159,12 @@ class SQLiteJobRepository:
             conn = self.db.connection
             conn.execute("BEGIN IMMEDIATE")
             try:
+                job = conn.execute(
+                    "SELECT target_redaction_version FROM jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                target_version = job["target_redaction_version"] if job else None
+
                 row = conn.execute(
                     """
                     SELECT * FROM pages
@@ -191,10 +198,19 @@ class SQLiteJobRepository:
                     """
                     INSERT INTO page_attempts
                         (attempt_id, job_id, page_id, worker_id, attempt_number,
-                         input_hash, status, content_hash, error, started_at, finished_at)
-                    VALUES (?, ?, ?, ?, ?, NULL, 'STARTED', NULL, NULL, ?, NULL)
+                         redaction_version, input_hash, status, content_hash, error,
+                         started_at, finished_at)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, 'STARTED', NULL, NULL, ?, NULL)
                     """,
-                    (attempt_id, job_id, page_id, worker_id, attempt_number, now_iso),
+                    (
+                        attempt_id,
+                        job_id,
+                        page_id,
+                        worker_id,
+                        attempt_number,
+                        target_version,
+                        now_iso,
+                    ),
                 )
 
                 cur = conn.execute(
@@ -234,16 +250,82 @@ class SQLiteJobRepository:
                 conn.execute("ROLLBACK")
                 raise
 
-    def record_attempt_input(
-        self, job_id: str, page_id: str, attempt_id: str, input_hash: str
+    def begin_upgrade(
+        self,
+        job_id: str,
+        target_version: str,
+        rerun_page_ids: list[str],
+        now_iso: str,
     ) -> None:
-        self.db.execute(
-            """
-            UPDATE page_attempts SET input_hash = ?
-            WHERE job_id = ? AND page_id = ? AND attempt_id = ?
-            """,
-            (input_hash, job_id, page_id, attempt_id),
-        )
+        rerun_set = set(rerun_page_ids)
+        with self.db.lock:
+            conn = self.db.connection
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'PROCESSING', target_redaction_version = ?,
+                        redaction_version = ?, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (target_version, target_version, now_iso, job_id),
+                )
+                pages = conn.execute(
+                    "SELECT page_id FROM pages WHERE job_id = ?", (job_id,)
+                ).fetchall()
+                for r in pages:
+                    pid = r["page_id"]
+                    if pid in rerun_set:
+                        conn.execute(
+                            """
+                            UPDATE pages
+                            SET status = 'PENDING', artifact_hash = NULL,
+                                lease_owner = NULL, lease_expires_at = NULL,
+                                error = NULL, updated_at = ?
+                            WHERE job_id = ? AND page_id = ?
+                            """,
+                            (now_iso, job_id, pid),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE pages
+                            SET status = 'COMPLETED', lease_owner = NULL,
+                                lease_expires_at = NULL, error = NULL, updated_at = ?
+                            WHERE job_id = ? AND page_id = ?
+                            """,
+                            (now_iso, job_id, pid),
+                        )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def record_attempt_input(
+        self,
+        job_id: str,
+        page_id: str,
+        attempt_id: str,
+        input_hash: str,
+        redaction_version: str | None = None,
+    ) -> None:
+        if redaction_version is not None:
+            self.db.execute(
+                """
+                UPDATE page_attempts SET input_hash = ?, redaction_version = ?
+                WHERE job_id = ? AND page_id = ? AND attempt_id = ?
+                """,
+                (input_hash, redaction_version, job_id, page_id, attempt_id),
+            )
+        else:
+            self.db.execute(
+                """
+                UPDATE page_attempts SET input_hash = ?
+                WHERE job_id = ? AND page_id = ? AND attempt_id = ?
+                """,
+                (input_hash, job_id, page_id, attempt_id),
+            )
 
     def complete_attempt(
         self,
@@ -255,15 +337,36 @@ class SQLiteJobRepository:
         content_hash: str | None,
         error: str | None,
         finished_at: str,
+        redaction_version: str | None = None,
     ) -> None:
-        self.db.execute(
-            """
-            UPDATE page_attempts
-            SET status = ?, content_hash = ?, error = ?, finished_at = ?
-            WHERE job_id = ? AND page_id = ? AND attempt_id = ?
-            """,
-            (status, content_hash, error, finished_at, job_id, page_id, attempt_id),
-        )
+        if redaction_version is not None:
+            self.db.execute(
+                """
+                UPDATE page_attempts
+                SET status = ?, content_hash = ?, error = ?, finished_at = ?,
+                    redaction_version = COALESCE(?, redaction_version)
+                WHERE job_id = ? AND page_id = ? AND attempt_id = ?
+                """,
+                (
+                    status,
+                    content_hash,
+                    error,
+                    finished_at,
+                    redaction_version,
+                    job_id,
+                    page_id,
+                    attempt_id,
+                ),
+            )
+        else:
+            self.db.execute(
+                """
+                UPDATE page_attempts
+                SET status = ?, content_hash = ?, error = ?, finished_at = ?
+                WHERE job_id = ? AND page_id = ? AND attempt_id = ?
+                """,
+                (status, content_hash, error, finished_at, job_id, page_id, attempt_id),
+            )
 
     def list_attempts(self, job_id: str, page_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -308,35 +411,54 @@ class SQLiteJobRepository:
         self.db.execute(
             """
             INSERT OR IGNORE INTO artifacts
-                (page_id, job_id, document_id, order_index, title, blocks_json,
-                 missing_alt_text_json, redaction_version, content_hash, storage_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (page_id, redaction_version, job_id, document_id, order_index, title,
+                 blocks_json, raw_blocks_json, matched_types_json, input_hash,
+                 missing_alt_text_json, content_hash, storage_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 artifact["page_id"],
+                artifact["redaction_version"],
                 artifact["job_id"],
                 artifact["document_id"],
                 artifact["order_index"],
                 artifact["title"],
                 artifact["blocks_json"],
+                artifact.get("raw_blocks_json", "[]"),
+                artifact.get("matched_types_json", "[]"),
+                artifact.get("input_hash", ""),
                 artifact["missing_alt_text_json"],
-                artifact["redaction_version"],
                 artifact["content_hash"],
                 artifact["storage_key"],
             ),
         )
 
-    def get_artifact(self, page_id: str) -> dict[str, Any] | None:
+    def get_artifact(
+        self, page_id: str, redaction_version: str
+    ) -> dict[str, Any] | None:
         row = self.db.execute(
-            "SELECT * FROM artifacts WHERE page_id = ?", (page_id,)
+            "SELECT * FROM artifacts WHERE page_id = ? AND redaction_version = ?",
+            (page_id, redaction_version),
         ).fetchone()
         return _artifact_row(row) if row else None
 
-    def list_artifacts(self, job_id: str) -> list[dict[str, Any]]:
-        rows = self.db.execute(
-            "SELECT * FROM artifacts WHERE job_id = ? ORDER BY order_index ASC",
-            (job_id,),
-        ).fetchall()
+    def list_artifacts(
+        self, job_id: str, redaction_version: str | None = None
+    ) -> list[dict[str, Any]]:
+        if redaction_version is not None:
+            rows = self.db.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE job_id = ? AND redaction_version = ?
+                ORDER BY order_index ASC
+                """,
+                (job_id, redaction_version),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM artifacts WHERE job_id = ? ORDER BY order_index ASC",
+                (job_id,),
+            ).fetchall()
         return [_artifact_row(r) for r in rows]
 
     def publish_manifest(self, manifest: dict[str, Any]) -> bool:
@@ -345,8 +467,8 @@ class SQLiteJobRepository:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute(
-                    "SELECT job_id FROM manifests WHERE job_id = ?",
-                    (manifest["job_id"],),
+                    "SELECT job_id FROM manifests WHERE job_id = ? AND redaction_version = ?",
+                    (manifest["job_id"], manifest["redaction_version"]),
                 ).fetchone()
                 if existing is not None:
                     conn.execute("COMMIT")
@@ -354,24 +476,35 @@ class SQLiteJobRepository:
                 conn.execute(
                     """
                     INSERT INTO manifests
-                        (job_id, document_id, manifest_hash, storage_key,
-                         redaction_version, document_title, pages_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (job_id, redaction_version, document_id, manifest_version,
+                         manifest_hash, storage_key, document_title,
+                         pages_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         manifest["job_id"],
+                        manifest["redaction_version"],
                         manifest["document_id"],
+                        manifest["manifest_version"],
                         manifest["manifest_hash"],
                         manifest["storage_key"],
-                        manifest["redaction_version"],
                         manifest["document_title"],
                         manifest["pages_json"],
                         manifest["created_at"],
                     ),
                 )
                 conn.execute(
-                    "UPDATE jobs SET status = 'COMPLETED', updated_at = ? WHERE job_id = ?",
-                    (manifest["created_at"], manifest["job_id"]),
+                    """
+                    UPDATE jobs
+                    SET status = 'COMPLETED', target_redaction_version = NULL,
+                        redaction_version = ?, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        manifest["redaction_version"],
+                        manifest["created_at"],
+                        manifest["job_id"],
+                    ),
                 )
                 conn.execute("COMMIT")
                 return True
@@ -379,22 +512,31 @@ class SQLiteJobRepository:
                 conn.execute("ROLLBACK")
                 raise
 
-    def get_manifest(self, job_id: str) -> dict[str, Any] | None:
-        row = self.db.execute(
-            "SELECT * FROM manifests WHERE job_id = ?", (job_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        return {
-            "job_id": row["job_id"],
-            "document_id": row["document_id"],
-            "manifest_hash": row["manifest_hash"],
-            "storage_key": row["storage_key"],
-            "redaction_version": row["redaction_version"],
-            "document_title": row["document_title"],
-            "pages": json.loads(row["pages_json"]),
-            "created_at": row["created_at"],
-        }
+    def get_manifest(
+        self, job_id: str, redaction_version: str | None = None
+    ) -> dict[str, Any] | None:
+        if redaction_version is not None:
+            row = self.db.execute(
+                "SELECT * FROM manifests WHERE job_id = ? AND redaction_version = ?",
+                (job_id, redaction_version),
+            ).fetchone()
+        else:
+            row = self.db.execute(
+                """
+                SELECT * FROM manifests
+                WHERE job_id = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+        return _manifest_row(row) if row else None
+
+    def list_manifests(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM manifests WHERE job_id = ? ORDER BY created_at ASC",
+            (job_id,),
+        ).fetchall()
+        return [_manifest_row(r) for r in rows]
 
     def list_unfinished_jobs(self) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -421,6 +563,7 @@ def _job_row(row: sqlite3.Row) -> dict[str, Any]:
         "document_id": row["document_id"],
         "status": row["status"],
         "redaction_version": row["redaction_version"],
+        "target_redaction_version": row["target_redaction_version"],
         "cancel_requested": bool(row["cancel_requested"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -453,6 +596,7 @@ def _attempt_row(row: sqlite3.Row) -> dict[str, Any]:
         "page_id": row["page_id"],
         "worker_id": row["worker_id"],
         "attempt_number": row["attempt_number"],
+        "redaction_version": row["redaction_version"],
         "input_hash": row["input_hash"],
         "status": row["status"],
         "content_hash": row["content_hash"],
@@ -465,13 +609,30 @@ def _attempt_row(row: sqlite3.Row) -> dict[str, Any]:
 def _artifact_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "page_id": row["page_id"],
+        "redaction_version": row["redaction_version"],
         "job_id": row["job_id"],
         "document_id": row["document_id"],
         "order_index": row["order_index"],
         "title": row["title"],
         "blocks_json": row["blocks_json"],
+        "raw_blocks_json": row["raw_blocks_json"],
+        "matched_types_json": row["matched_types_json"],
+        "input_hash": row["input_hash"],
         "missing_alt_text_json": row["missing_alt_text_json"],
-        "redaction_version": row["redaction_version"],
         "content_hash": row["content_hash"],
         "storage_key": row["storage_key"],
+    }
+
+
+def _manifest_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "job_id": row["job_id"],
+        "redaction_version": row["redaction_version"],
+        "document_id": row["document_id"],
+        "manifest_version": row["manifest_version"],
+        "manifest_hash": row["manifest_hash"],
+        "storage_key": row["storage_key"],
+        "document_title": row["document_title"],
+        "pages": json.loads(row["pages_json"]),
+        "created_at": row["created_at"],
     }

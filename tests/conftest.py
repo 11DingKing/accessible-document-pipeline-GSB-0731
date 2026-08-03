@@ -23,8 +23,13 @@ def container():
     return build_container(db_path=":memory:")
 
 
-def run_to_completion(container, document_id: str = "DOC-11", worker_id: str = "w1") -> dict:
-    container.jobs.submit_job(document_id)
+def run_to_completion(
+    container,
+    document_id: str = "DOC-11",
+    worker_id: str = "w1",
+    redaction_version: str | None = None,
+) -> dict:
+    container.jobs.submit_job(document_id, redaction_version=redaction_version)
     jobs = container.repo.list_unfinished_jobs()
     job_id = jobs[0]["job_id"]
     worker = container.build_worker(worker_id)
@@ -39,7 +44,7 @@ def comparable_manifest(detail: dict) -> dict:
     m = detail["manifest"]
     assert m is not None
     return {
-        "manifestVersion": "artifact.v1",
+        "manifestVersion": m.get("manifest_version", "artifact.v1"),
         "documentId": m["document_id"],
         "redactionVersion": m["redaction_version"],
         "documentTitle": m["document_title"],
@@ -54,6 +59,10 @@ def comparable_manifest(detail: dict) -> dict:
             for p in sorted(m["pages"], key=lambda p: p["order"])
         ],
     }
+
+
+def build_fresh():
+    return build_container(db_path=":memory:")
 
 
 def artifact_hashes(detail: dict) -> dict[str, str]:

@@ -88,8 +88,18 @@ class JobRepository(Protocol):
     ) -> dict[str, Any] | None:
         ...
 
+    def begin_upgrade(
+        self, job_id: str, target_version: str, rerun_page_ids: list[str], now_iso: str
+    ) -> None:
+        ...
+
     def record_attempt_input(
-        self, job_id: str, page_id: str, attempt_id: str, input_hash: str
+        self,
+        job_id: str,
+        page_id: str,
+        attempt_id: str,
+        input_hash: str,
+        redaction_version: str | None = None,
     ) -> None:
         ...
 
@@ -103,6 +113,7 @@ class JobRepository(Protocol):
         content_hash: str | None,
         error: str | None,
         finished_at: str,
+        redaction_version: str | None = None,
     ) -> None:
         ...
 
@@ -123,16 +134,23 @@ class JobRepository(Protocol):
     def save_artifact(self, artifact: dict[str, Any]) -> None:
         ...
 
-    def get_artifact(self, page_id: str) -> dict[str, Any] | None:
+    def get_artifact(self, page_id: str, redaction_version: str) -> dict[str, Any] | None:
         ...
 
-    def list_artifacts(self, job_id: str) -> list[dict[str, Any]]:
+    def list_artifacts(
+        self, job_id: str, redaction_version: str | None = None
+    ) -> list[dict[str, Any]]:
         ...
 
     def publish_manifest(self, manifest: dict[str, Any]) -> bool:
         ...
 
-    def get_manifest(self, job_id: str) -> dict[str, Any] | None:
+    def get_manifest(
+        self, job_id: str, redaction_version: str | None = None
+    ) -> dict[str, Any] | None:
+        ...
+
+    def list_manifests(self, job_id: str) -> list[dict[str, Any]]:
         ...
 
     def list_unfinished_jobs(self) -> list[dict[str, Any]]:

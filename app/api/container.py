@@ -4,6 +4,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from app.application.jobs import JobApplicationService, build_redaction_service, load_catalog
+from app.application.upgrade import RuleUpgradeService
 from app.application.worker import LeaseConfig, Worker
 from app.domain.services import DocumentProcessor, ManifestPublisher
 from app.infrastructure.clock import SystemClock
@@ -32,6 +33,7 @@ class Container:
     jobs: JobApplicationService
     processor: DocumentProcessor
     publisher: ManifestPublisher
+    upgrade: RuleUpgradeService
     lease_config: LeaseConfig
     catalog: dict
 
@@ -49,6 +51,7 @@ class Container:
             worker_id=worker_id,
             lease_config=self.lease_config,
             disable_renewal=disable_renewal,
+            upgrade_service=self.upgrade,
         )
 
 
@@ -58,13 +61,14 @@ def build_container(db_path: str = ":memory:") -> Container:
     repo = SQLiteJobRepository(db)
     storage = InMemoryStorage()
     fault_storage = FaultInjectingStorage(storage)
-    converter = FakeConverter()
+    converter = FakeConverter(catalog.get("textPages", {}))
     ocr = FakeOcr(catalog.get("fakeOcr", {}))
     clock = SystemClock()
     id_gen = UuidGenerator()
     redaction = build_redaction_service(catalog)
     processor = DocumentProcessor(converter, ocr, fault_storage, repo, redaction, clock)
-    publisher = ManifestPublisher(fault_storage, repo, clock)
+    publisher = ManifestPublisher(fault_storage, repo, clock, redaction)
+    upgrade = RuleUpgradeService(repo, processor, redaction, clock)
     jobs = JobApplicationService(repo, clock, id_gen, redaction, catalog)
     lease_cfg = LeaseConfig(
         duration_seconds=float(catalog["lease"]["durationSeconds"]),
@@ -83,6 +87,7 @@ def build_container(db_path: str = ":memory:") -> Container:
         jobs=jobs,
         processor=processor,
         publisher=publisher,
+        upgrade=upgrade,
         lease_config=lease_cfg,
         catalog=catalog,
     )

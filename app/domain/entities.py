@@ -85,6 +85,9 @@ class PageArtifact:
     missing_alt_text: list[str]
     redaction_version: str
     content_hash: str
+    raw_blocks: list[dict[str, Any]] = field(default_factory=list)
+    matched_types: list[str] = field(default_factory=list)
+    input_hash: str = ""
 
     def to_canonical_dict(self) -> dict[str, Any]:
         return {

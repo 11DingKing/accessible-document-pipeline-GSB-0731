@@ -8,28 +8,31 @@ from app.domain.enums import BlockRole
 from app.domain.exceptions import OcrTimeoutError
 
 
-TEXT_PAGE_CONTENT: dict[str, list[TextBlock]] = {
-    "P-11-1": [
-        TextBlock(block_id="tb-P-11-1-1", text="民事起诉状", role=BlockRole.HEADING),
-        TextBlock(
-            block_id="tb-P-11-1-2",
-            text="原告与被告因合同纠纷一案，现依法提起诉讼。",
-            role=BlockRole.PARAGRAPH,
-        ),
-    ],
-}
+def _text_blocks_from_catalog(text_pages: dict) -> dict[str, list[TextBlock]]:
+    result: dict[str, list[TextBlock]] = {}
+    for page_id, blocks in text_pages.items():
+        result[page_id] = [
+            TextBlock(
+                block_id=b["blockId"],
+                text=b["text"],
+                role=BlockRole(b.get("role", "PARAGRAPH").lower()),
+            )
+            for b in blocks
+        ]
+    return result
 
 
 class FakeConverter:
-    def __init__(self) -> None:
+    def __init__(self, text_pages: dict | None = None) -> None:
         self.calls: list[tuple[str, str, str]] = []
+        self._text_pages = _text_blocks_from_catalog(text_pages or {})
 
     def convert_page(self, document_id: str, page_id: str, kind: str) -> PageContent:
         self.calls.append((document_id, page_id, kind))
         if kind == "TEXT":
             return PageContent(
                 page_id=page_id,
-                text_blocks=list(TEXT_PAGE_CONTENT.get(page_id, [])),
+                text_blocks=list(self._text_pages.get(page_id, [])),
                 image_blocks=[],
             )
         return PageContent(

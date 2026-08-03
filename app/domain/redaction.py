@@ -12,6 +12,11 @@ REDACTION_PLACEHOLDERS = {
     "MOBILE_PHONE": "[REDACTED:MOBILE_PHONE]",
 }
 
+SENSITIVE_PATTERNS = {
+    "PRC_ID": PRC_ID_PATTERN,
+    "MOBILE_PHONE": MOBILE_PHONE_PATTERN,
+}
+
 
 @dataclass(frozen=True)
 class RedactionRule:
@@ -22,33 +27,97 @@ class RedactionRule:
     def redact(self, text: str) -> str:
         result = text
         for t in self.types:
-            if t == "PRC_ID":
-                result = PRC_ID_PATTERN.sub(REDACTION_PLACEHOLDERS["PRC_ID"], result)
-            elif t == "MOBILE_PHONE":
-                result = MOBILE_PHONE_PATTERN.sub(REDACTION_PLACEHOLDERS["MOBILE_PHONE"], result)
+            pattern = SENSITIVE_PATTERNS.get(t)
+            if pattern is not None:
+                result = pattern.sub(REDACTION_PLACEHOLDERS[t], result)
         return result
+
+
+def matched_sensitive_types(text: str) -> frozenset[str]:
+    found: set[str] = set()
+    for name, pattern in SENSITIVE_PATTERNS.items():
+        if pattern.search(text):
+            found.add(name)
+    return frozenset(found)
 
 
 class RedactionService:
     def __init__(self, rules: list[RedactionRule]) -> None:
         self._rules_by_version: dict[str, RedactionRule] = {r.version: r for r in rules}
-        self._latest = self._resolve_latest(rules)
+        self._chain = self._resolve_chain(rules)
+        self._latest = self._chain[-1]
+        self._manifest_versions = {
+            rule.version: f"artifact.v{idx + 1}"
+            for idx, rule in enumerate(self._chain)
+        }
 
     @staticmethod
-    def _resolve_latest(rules: list[RedactionRule]) -> RedactionRule:
+    def _resolve_chain(rules: list[RedactionRule]) -> list[RedactionRule]:
         by_successor = {r.succeeds: r for r in rules if r.succeeds is not None}
-        roots = [r for r in rules if r.version not in by_successor]
-        current = roots[0] if roots else rules[0]
-        while current.version in by_successor:
-            current = by_successor[current.version]
-        return current
+        first = next((r for r in rules if r.succeeds is None), rules[0])
+        chain: list[RedactionRule] = []
+        current: RedactionRule | None = first
+        seen: set[str] = set()
+        while current is not None and current.version not in seen:
+            seen.add(current.version)
+            chain.append(current)
+            current = by_successor.get(current.version)
+        return chain
 
     @property
     def latest_version(self) -> str:
         return self._latest.version
 
+    @property
+    def chain(self) -> list[RedactionRule]:
+        return list(self._chain)
+
     def get_rule(self, version: str) -> RedactionRule:
         return self._rules_by_version[version]
 
+    def manifest_version_for(self, redaction_version: str) -> str:
+        return self._manifest_versions[redaction_version]
+
     def redact(self, text: str, version: str) -> str:
         return self.get_rule(version).redact(text)
+
+    def added_types(self, old_version: str, new_version: str) -> frozenset[str]:
+        old = set(self.get_rule(old_version).types)
+        new = set(self.get_rule(new_version).types)
+        return frozenset(new - old)
+
+    def is_successor(self, old_version: str, new_version: str) -> bool:
+        try:
+            old_idx = [r.version for r in self._chain].index(old_version)
+            new_idx = [r.version for r in self._chain].index(new_version)
+        except ValueError:
+            return False
+        return new_idx > old_idx
+
+    def rerun_page_ids(
+        self,
+        old_version: str,
+        new_version: str,
+        page_records: list[dict],
+    ) -> list[str]:
+        if not self.is_successor(old_version, new_version):
+            raise ValueError(
+                f"{new_version} is not a successor of {old_version}"
+            )
+        added = self.added_types(old_version, new_version)
+        rerun: list[str] = []
+        old_types = set(self.get_rule(old_version).types)
+        for rec in page_records:
+            matched = frozenset(rec.get("matched_types") or [])
+            stored_input_hash = rec.get("input_hash")
+            current_input_hash = rec.get("current_input_hash")
+            if stored_input_hash is not None and current_input_hash is not None:
+                if stored_input_hash != current_input_hash:
+                    rerun.append(rec["page_id"])
+                    continue
+            if matched & added:
+                rerun.append(rec["page_id"])
+                continue
+            if not (matched <= old_types) and matched:
+                rerun.append(rec["page_id"])
+        return rerun

@@ -28,8 +28,8 @@ def test_happy_path_doc11_produces_expected_manifest(container):
 
 def test_happy_path_redacts_sensitive_fields(container):
     run_to_completion(container, "DOC-11")
-    p11_2 = container.repo.get_artifact("P-11-2")
-    p11_3 = container.repo.get_artifact("P-11-3")
+    p11_2 = container.repo.get_artifact("P-11-2", "R2")
+    p11_3 = container.repo.get_artifact("P-11-3", "R2")
     import json
 
     blocks_2 = json.loads(p11_2["blocks_json"])

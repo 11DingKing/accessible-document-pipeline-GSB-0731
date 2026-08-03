@@ -6,7 +6,7 @@ import pytest
 
 from app.application.worker import LeaseConfig
 from app.domain.exceptions import AttemptSupersededError
-from tests.conftest import comparable_manifest, run_to_completion
+from tests.conftest import build_fresh, comparable_manifest, run_to_completion
 
 
 LONG_LEASE = LeaseConfig(duration_seconds=3600, renew_before_seconds=10)
@@ -72,7 +72,7 @@ def test_p11_2_lease_expiry_takeover_and_late_write_rejected():
         k for k in container.storage.artifacts if "/P-11-2/" in k
     ]
     assert len(stored_keys) == 1, "A must have stored the P-11-2 artifact before hanging"
-    assert container.repo.get_artifact("P-11-2") is None, (
+    assert container.repo.get_artifact("P-11-2", "R2") is None, (
         "A must not have published the P-11-2 artifact row before lease loss"
     )
 
@@ -145,7 +145,7 @@ def test_p11_2_lease_expiry_takeover_and_late_write_rejected():
     assert fence_rejected is False, (
         "A late write must be rejected by the lease/attempt fencing token"
     )
-    assert container.repo.get_artifact("P-11-2")["content_hash"] == baseline_hashes["P-11-2"]
+    assert container.repo.get_artifact("P-11-2", "R2")["content_hash"] == baseline_hashes["P-11-2"]
 
     recovered_manifest = comparable_manifest(detail)
     assert recovered_manifest == baseline, (

@@ -47,7 +47,9 @@ class JobApplicationService:
             d["documentId"]: d["pages"] for d in catalog.get("documents", [])
         }
 
-    def submit_job(self, document_id: str) -> dict[str, Any]:
+    def submit_job(
+        self, document_id: str, redaction_version: str | None = None
+    ) -> dict[str, Any]:
         if document_id not in self._pages_by_doc:
             raise ValueError(f"unknown documentId: {document_id}")
         existing = self.repo.get_job_by_document(document_id)
@@ -59,13 +61,15 @@ class JobApplicationService:
                 JobStatus.PROCESSING.value,
             ):
                 return existing
+        version = redaction_version or self.redaction.latest_version
+        self.redaction.get_rule(version)
         now = self.clock.now_iso()
         job_id = f"JOB-{self.id_gen.new()}"
         job = {
             "job_id": job_id,
             "document_id": document_id,
             "status": JobStatus.QUEUED.value,
-            "redaction_version": self.redaction.latest_version,
+            "redaction_version": version,
             "cancel_requested": False,
             "created_at": now,
             "updated_at": now,

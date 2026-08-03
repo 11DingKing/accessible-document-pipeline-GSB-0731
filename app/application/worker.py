@@ -40,6 +40,7 @@ class Worker:
         lease_config: LeaseConfig | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         disable_renewal: bool = False,
+        upgrade_service=None,
     ) -> None:
         self.repo = repo
         self.processor = processor
@@ -50,6 +51,7 @@ class Worker:
         self._sleep = sleep_fn or self._default_sleep
         self._stop = threading.Event()
         self._disable_renewal = disable_renewal
+        self.upgrade_service = upgrade_service
 
     @staticmethod
     def _default_sleep(seconds: float) -> None:
@@ -83,6 +85,8 @@ class Worker:
                 job_id, JobStatus.PROCESSING.value, self.clock.now_iso()
             )
 
+        self._recover_upgrade(job_id)
+
         while not self._stop.is_set():
             job = self.repo.get_job(job_id)
             if job is None:
@@ -105,6 +109,45 @@ class Worker:
             self._process_with_lease(job_id, job, page)
 
         return "STOPPED"
+
+    def _recover_upgrade(self, job_id: str) -> None:
+        if self.upgrade_service is None:
+            return
+        job = self.repo.get_job(job_id)
+        if job is None or not job.get("target_redaction_version"):
+            return
+        target = job["target_redaction_version"]
+        pages = self.repo.list_pages(job_id)
+        for page in pages:
+            if page["status"] != PageStatus.COMPLETED.value:
+                continue
+            if self.repo.get_artifact(page["page_id"], target) is not None:
+                continue
+            prior = self.repo.list_artifacts(job_id)
+            source = next(
+                (
+                    a
+                    for a in prior
+                    if a["page_id"] == page["page_id"]
+                    and a["redaction_version"] != target
+                ),
+                None,
+            )
+            if source is None:
+                continue
+            ctx = ProcessingContext(
+                job_id=job_id,
+                document_id=job["document_id"],
+                redaction_version=target,
+                worker_id=self.worker_id,
+            )
+            self.processor.materialize_rebuilt_artifact(ctx, page, source)
+            log.info(
+                "recovery materialized %s@%s for page %s",
+                target,
+                target,
+                page["page_id"],
+            )
 
     def process_one_page(self, job_id: str) -> bool:
         job = self.repo.get_job(job_id)
@@ -179,19 +222,21 @@ class Worker:
                     "lease_expires_at": None,
                     "updated_at": self.clock.now_iso(),
                 },
+                expect_owner=self.worker_id,
             )
-        except Exception:
+        except Exception as exc:
             log.exception("unexpected error on page %s", page["page_id"])
             self.repo.update_page(
                 job_id,
                 page["page_id"],
                 {
                     "status": PageStatus.PENDING.value,
-                    "error": "unexpected error",
+                    "error": f"unexpected error: {type(exc).__name__}",
                     "lease_owner": None,
                     "lease_expires_at": None,
                     "updated_at": self.clock.now_iso(),
                 },
+                expect_owner=self.worker_id,
             )
             raise
         finally:

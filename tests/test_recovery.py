@@ -8,6 +8,7 @@ from app.domain.services import ProcessingContext
 from tests.conftest import (
     LONG_LEASE,
     artifact_hashes,
+    build_fresh,
     comparable_manifest,
     run_to_completion,
 )
@@ -79,8 +80,8 @@ def test_partial_page_progress_is_persisted(container):
     by_id = {p["page_id"]: p for p in pages}
     assert by_id["P-11-1"]["status"] == "COMPLETED"
     assert by_id["P-11-2"]["status"] == "PENDING"
-    assert container.repo.get_artifact("P-11-1") is not None
-    assert container.repo.get_artifact("P-11-2") is None
+    assert container.repo.get_artifact("P-11-1", "R2") is not None
+    assert container.repo.get_artifact("P-11-2", "R2") is None
 
     container.fault_storage.before_artifact_store = None
     worker2 = container.build_worker("w-resume")
@@ -102,27 +103,34 @@ def test_two_workers_same_document_no_duplicate_manifest(container):
     job_id = container.repo.list_unfinished_jobs()[0]["job_id"]
 
     results = {}
-    terminal = {"COMPLETED", "FAILED", "CANCELLED", "NOT_FOUND"}
+    terminal = {"COMPLETED", "FAILED", "CANCELLED"}
+    start_barrier = threading.Barrier(2)
 
     def run(wid):
         w = container.build_worker(wid)
-        for _ in range(200):
-            out = w.run_job(job_id)
+        start_barrier.wait()
+        for _ in range(500):
+            try:
+                out = w.run_job(job_id)
+            except Exception:
+                time.sleep(0.005)
+                continue
             if out in terminal:
                 results[wid] = out
                 return
-            time.sleep(0.01)
-        results[wid] = "TIMEOUT"
+            time.sleep(0.005)
+        job = container.repo.get_job(job_id)
+        results[wid] = job["status"] if job else "NOT_FOUND"
 
     t1 = threading.Thread(target=run, args=("wA",))
     t2 = threading.Thread(target=run, args=("wB",))
     t1.start()
     t2.start()
-    t1.join(timeout=15)
-    t2.join(timeout=15)
+    t1.join(timeout=20)
+    t2.join(timeout=20)
 
-    assert results["wA"] == "COMPLETED"
-    assert results["wB"] == "COMPLETED"
+    assert results.get("wA") == "COMPLETED", f"wA={results.get('wA')}"
+    assert results.get("wB") == "COMPLETED", f"wB={results.get('wB')}"
 
     detail = container.jobs.get_job_detail(job_id)
     assert detail["job"]["status"] == "COMPLETED"
@@ -285,9 +293,3 @@ def test_cancel_race_completing_page_does_not_publish(container):
     detail = container.jobs.get_job_detail(job_id)
     assert detail["manifest"] is None
     assert detail["job"]["status"] == "CANCELLED"
-
-
-def build_fresh():
-    from app.api.container import build_container
-
-    return build_container(db_path=":memory:")

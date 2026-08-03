@@ -46,9 +46,13 @@ def _job_resp(job: dict) -> dict:
 def submit_job(req: SubmitJobRequest, request: Request) -> dict:
     container = request.app.state.container
     try:
-        job = container.jobs.submit_job(req.document_id)
+        job = container.jobs.submit_job(
+            req.document_id, redaction_version=req.redaction_version
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=f"unknown redaction version: {exc}")
     request.app.state.worker_manager.wake()
     return _job_resp(job)
 
@@ -83,6 +87,42 @@ def retry_job(job_id: str, request: Request) -> dict:
         raise HTTPException(status_code=404, detail="job not found")
     request.app.state.worker_manager.wake()
     return _job_resp(job)
+
+
+@router.post("/{job_id}/upgrade")
+def upgrade_job(job_id: str, request: Request, payload: dict) -> dict:
+    container = request.app.state.container
+    target = payload.get("redactionVersion")
+    if not target:
+        raise HTTPException(status_code=400, detail="redactionVersion is required")
+    try:
+        plan = container.upgrade.upgrade(job_id, target)
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    request.app.state.worker_manager.wake()
+    return {
+        "jobId": plan.job_id,
+        "documentId": plan.document_id,
+        "fromVersion": plan.from_version,
+        "toVersion": plan.to_version,
+        "rerunPageIds": list(plan.rerun_page_ids),
+        "reusedPageIds": list(plan.reused_page_ids),
+    }
+
+
+@router.get("/{job_id}/manifests/{redaction_version}")
+def get_manifest_version(job_id: str, redaction_version: str, request: Request) -> dict:
+    container = request.app.state.container
+    manifest = container.repo.get_manifest(job_id, redaction_version)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail="manifest not found")
+    return manifest
+
+
+@router.get("/{job_id}/manifests")
+def list_manifest_versions(job_id: str, request: Request) -> list[dict]:
+    container = request.app.state.container
+    return container.repo.list_manifests(job_id)
 
 
 @router.get("", response_model=list[JobResponse])

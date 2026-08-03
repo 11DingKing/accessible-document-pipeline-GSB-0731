@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 class SubmitJobRequest(BaseModel):
     document_id: str = Field(..., alias="documentId")
+    redaction_version: str | None = Field(None, alias="redactionVersion")
 
 
 class PageResponse(BaseModel):

@@ -2,18 +2,30 @@
   "manifestVersion": "artifact.v1",
   "documents": [
     {"documentId": "DOC-11", "pages": [{"pageId": "P-11-1", "kind": "TEXT"}, {"pageId": "P-11-2", "kind": "SCAN"}, {"pageId": "P-11-3", "kind": "SCAN"}]},
-    {"documentId": "DOC-12", "pages": [{"pageId": "P-12-1", "kind": "SCAN"}]}
+    {"documentId": "DOC-12", "pages": [{"pageId": "P-12-1", "kind": "SCAN"}]},
+    {"documentId": "DOC-20", "pages": [{"pageId": "P-20-1", "kind": "TEXT"}, {"pageId": "P-20-2", "kind": "SCAN"}, {"pageId": "P-20-3", "kind": "SCAN"}]}
   ],
+  "textPages": {
+    "P-11-1": [
+      {"blockId": "tb-P-11-1-1", "text": "民事起诉状", "role": "HEADING"},
+      {"blockId": "tb-P-11-1-2", "text": "原告与被告因合同纠纷一案，现依法提起诉讼。", "role": "PARAGRAPH"}
+    ],
+    "P-20-1": [
+      {"blockId": "tb-P-20-1-1", "text": "合同编号 HT-2024-001", "role": "HEADING"},
+      {"blockId": "tb-P-20-1-2", "text": "甲方身份证号 110101199001011234，双方签字盖章。", "role": "PARAGRAPH"}
+    ]
+  },
   "fakeOcr": {
     "P-11-2": {"attempt1": "TIMEOUT", "attempt2": "身份证号 110101199001011234"},
     "P-11-3": {"attempt1": "电话 13800138000"},
-    "P-12-1": {"attempt1": "HEADING: 法律援助决定书"}
+    "P-12-1": {"attempt1": "HEADING: 法律援助决定书"},
+    "P-20-2": {"attempt1": "身份证号 110101199001011234 联系电话 13800138000"},
+    "P-20-3": {"attempt1": "紧急联系电话 13900139000"}
   },
   "redactionRules": [
     {"version": "R1", "types": ["PRC_ID"]},
     {"version": "R2", "types": ["PRC_ID", "MOBILE_PHONE"], "succeeds": "R1"}
   ],
   "lease": {"durationSeconds": 30, "renewBeforeSeconds": 10},
-  "invariants": ["successful page artifacts are not duplicated", "old manifests remain immutable", "cancelled jobs never publish a final manifest"]
+  "invariants": ["successful page artifacts are not duplicated", "old manifests remain immutable", "cancelled jobs never publish a final manifest", "a rule upgrade never exposes a mixed-version manifest"]
 }
-
