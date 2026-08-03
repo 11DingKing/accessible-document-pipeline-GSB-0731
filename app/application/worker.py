@@ -172,7 +172,7 @@ class Worker:
 
     def _process_with_lease(self, job_id: str, job: dict, page: dict) -> None:
         stop_renewer = threading.Event()
-        renewer_error: list[BaseException | None] = [None]
+        lease_lost = threading.Event()
 
         def renew_loop() -> None:
             interval = max(
@@ -187,18 +187,22 @@ class Worker:
                     job_id, page["page_id"], self.worker_id, self._lease_expiry()
                 )
                 if not ok:
-                    renewer_error[0] = LeaseLostError("lease renewal failed")
+                    lease_lost.set()
                     return
 
         renewer = threading.Thread(
             target=renew_loop, name=f"renew-{page['page_id']}", daemon=True
         )
         renewer.start()
+        target_version = (
+            job.get("target_redaction_version") or job["redaction_version"]
+        )
         ctx = ProcessingContext(
             job_id=job_id,
             document_id=job["document_id"],
-            redaction_version=job["redaction_version"],
+            redaction_version=target_version,
             worker_id=self.worker_id,
+            lease_lost=lease_lost,
         )
         try:
             self.processor.process_page(ctx, page)
@@ -253,6 +257,9 @@ class Worker:
         )
 
     def _try_finalize(self, job_id: str, job: dict) -> str:
+        fresh = self.repo.get_job(job_id)
+        if fresh is not None:
+            job = fresh
         if job["cancel_requested"]:
             self._finalize_cancel(job_id)
             return "CANCELLED"
@@ -264,16 +271,19 @@ class Worker:
             return "FAILED"
         if counts.get("PENDING", 0) or counts.get("PROCESSING", 0):
             return "PROCESSING"
+        target_version = (
+            job.get("target_redaction_version") or job["redaction_version"]
+        )
         ctx = ProcessingContext(
             job_id=job_id,
             document_id=job["document_id"],
-            redaction_version=job["redaction_version"],
+            redaction_version=target_version,
             worker_id=self.worker_id,
         )
         published = self.publisher.try_publish(ctx)
         if published:
             return "COMPLETED"
-        existing = self.repo.get_manifest(job_id)
+        existing = self.repo.get_manifest(job_id, target_version)
         if existing is not None:
             return "COMPLETED"
         return "PROCESSING"

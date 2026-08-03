@@ -134,6 +134,18 @@ class JobRepository(Protocol):
     def save_artifact(self, artifact: dict[str, Any]) -> None:
         ...
 
+    def complete_page(
+        self,
+        job_id: str,
+        page_id: str,
+        artifact: dict[str, Any],
+        *,
+        owner: str,
+        attempt_id: str,
+        completed_at: str,
+    ) -> bool:
+        ...
+
     def get_artifact(self, page_id: str, redaction_version: str) -> dict[str, Any] | None:
         ...
 

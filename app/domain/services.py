@@ -37,6 +37,7 @@ class ProcessingContext:
     document_id: str
     redaction_version: str
     worker_id: str
+    lease_lost: object | None = None
 
 
 def compute_input_hash(page_id: str, kind: str, content: PageContent) -> str:
@@ -143,12 +144,51 @@ class DocumentProcessor:
         if self.before_page_finalize is not None:
             self.before_page_finalize(page_id, attempt_id or "")
 
+        artifact_row = {
+            "page_id": page_id,
+            "document_id": ctx.document_id,
+            "job_id": ctx.job_id,
+            "order_index": page["order_index"],
+            "title": artifact.title,
+            "blocks_json": json.dumps(artifact.blocks, ensure_ascii=False),
+            "raw_blocks_json": json.dumps(artifact.raw_blocks, ensure_ascii=False),
+            "matched_types_json": json.dumps(
+                artifact.matched_types, ensure_ascii=False
+            ),
+            "input_hash": artifact.input_hash,
+            "missing_alt_text_json": json.dumps(
+                artifact.missing_alt_text, ensure_ascii=False
+            ),
+            "redaction_version": artifact.redaction_version,
+            "content_hash": artifact.content_hash,
+            "storage_key": artifact_key,
+        }
+
         try:
             if attempt_id:
                 self._verify_attempt_still_active(ctx, page_id, attempt_id, input_hash)
-            finalized = self._finalize_page(
-                ctx, page, artifact, artifact_key, attempt_id
-            )
+                finalized = self.repo.complete_page(
+                    ctx.job_id,
+                    page_id,
+                    artifact_row,
+                    owner=ctx.worker_id,
+                    attempt_id=attempt_id,
+                    completed_at=self.clock.now_iso(),
+                )
+            else:
+                self.repo.save_artifact(artifact_row)
+                finalized = self.repo.update_page(
+                    ctx.job_id,
+                    page_id,
+                    {
+                        "status": PageStatus.COMPLETED.value,
+                        "artifact_hash": artifact.content_hash,
+                        "error": None,
+                        "lease_owner": None,
+                        "lease_expires_at": None,
+                        "updated_at": self.clock.now_iso(),
+                    },
+                )
             if not finalized:
                 raise AttemptSupersededError(
                     f"attempt {attempt_id} for page {page_id} was fenced out at finalize"
@@ -173,27 +213,6 @@ class DocumentProcessor:
                 )
             raise
 
-        self.repo.save_artifact(
-            {
-                "page_id": page_id,
-                "document_id": ctx.document_id,
-                "job_id": ctx.job_id,
-                "order_index": page["order_index"],
-                "title": artifact.title,
-                "blocks_json": json.dumps(artifact.blocks, ensure_ascii=False),
-                "raw_blocks_json": json.dumps(artifact.raw_blocks, ensure_ascii=False),
-                "matched_types_json": json.dumps(
-                    artifact.matched_types, ensure_ascii=False
-                ),
-                "input_hash": artifact.input_hash,
-                "missing_alt_text_json": json.dumps(
-                    artifact.missing_alt_text, ensure_ascii=False
-                ),
-                "redaction_version": artifact.redaction_version,
-                "content_hash": artifact.content_hash,
-                "storage_key": artifact_key,
-            }
-        )
         if attempt_id:
             self.repo.complete_attempt(
                 ctx.job_id,
@@ -214,6 +233,10 @@ class DocumentProcessor:
         attempt_id: str,
         input_hash: str | None,
     ) -> None:
+        if ctx.lease_lost is not None and ctx.lease_lost.is_set():
+            raise LeaseLostError(
+                f"worker {ctx.worker_id} lease renewal failed for page {page_id}"
+            )
         current = self.repo.get_page(ctx.job_id, page_id)
         if current is None:
             raise AttemptSupersededError(f"page {page_id} disappeared")
@@ -236,32 +259,6 @@ class DocumentProcessor:
                     raise StaleInputError(
                         f"input hash mismatch for attempt {attempt_id} on page {page_id}"
                     )
-
-    def _finalize_page(
-        self,
-        ctx: ProcessingContext,
-        page: dict,
-        artifact: PageArtifact,
-        artifact_key: str,
-        attempt_id: str | None,
-    ) -> bool:
-        now = self.clock.now_iso()
-        fields = {
-            "status": PageStatus.COMPLETED.value,
-            "artifact_hash": artifact.content_hash,
-            "error": None,
-            "lease_owner": None,
-            "lease_expires_at": None,
-            "updated_at": now,
-        }
-        updated = self.repo.update_page(
-            ctx.job_id,
-            page["page_id"],
-            fields,
-            expect_owner=ctx.worker_id,
-            expect_attempt_id=attempt_id,
-        )
-        return updated
 
     def _run_ocr(
         self,

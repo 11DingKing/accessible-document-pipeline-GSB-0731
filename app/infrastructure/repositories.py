@@ -433,6 +433,84 @@ class SQLiteJobRepository:
             ),
         )
 
+    def complete_page(
+        self,
+        job_id: str,
+        page_id: str,
+        artifact: dict[str, Any],
+        *,
+        owner: str,
+        attempt_id: str,
+        completed_at: str,
+    ) -> bool:
+        with self.db.lock:
+            conn = self.db.connection
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    """
+                    SELECT lease_owner, current_attempt_id, status
+                    FROM pages WHERE job_id = ? AND page_id = ?
+                    """,
+                    (job_id, page_id),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return False
+                if row["lease_owner"] != owner or row["current_attempt_id"] != attempt_id:
+                    conn.execute("ROLLBACK")
+                    return False
+
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO artifacts
+                        (page_id, redaction_version, job_id, document_id, order_index,
+                         title, blocks_json, raw_blocks_json, matched_types_json,
+                         input_hash, missing_alt_text_json, content_hash, storage_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        artifact["page_id"],
+                        artifact["redaction_version"],
+                        artifact["job_id"],
+                        artifact["document_id"],
+                        artifact["order_index"],
+                        artifact["title"],
+                        artifact["blocks_json"],
+                        artifact.get("raw_blocks_json", "[]"),
+                        artifact.get("matched_types_json", "[]"),
+                        artifact.get("input_hash", ""),
+                        artifact["missing_alt_text_json"],
+                        artifact["content_hash"],
+                        artifact["storage_key"],
+                    ),
+                )
+                cur = conn.execute(
+                    """
+                    UPDATE pages
+                    SET status = 'COMPLETED', artifact_hash = ?, error = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                    WHERE job_id = ? AND page_id = ?
+                      AND lease_owner = ? AND current_attempt_id = ?
+                    """,
+                    (
+                        artifact["content_hash"],
+                        completed_at,
+                        job_id,
+                        page_id,
+                        owner,
+                        attempt_id,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    conn.execute("ROLLBACK")
+                    return False
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def get_artifact(
         self, page_id: str, redaction_version: str
     ) -> dict[str, Any] | None:
@@ -466,6 +544,17 @@ class SQLiteJobRepository:
             conn = self.db.connection
             conn.execute("BEGIN IMMEDIATE")
             try:
+                job_row = conn.execute(
+                    "SELECT cancel_requested, status FROM jobs WHERE job_id = ?",
+                    (manifest["job_id"],),
+                ).fetchone()
+                if job_row is None:
+                    conn.execute("ROLLBACK")
+                    return False
+                if job_row["cancel_requested"]:
+                    conn.execute("ROLLBACK")
+                    return False
+
                 existing = conn.execute(
                     "SELECT job_id FROM manifests WHERE job_id = ? AND redaction_version = ?",
                     (manifest["job_id"], manifest["redaction_version"]),
@@ -498,7 +587,7 @@ class SQLiteJobRepository:
                     UPDATE jobs
                     SET status = 'COMPLETED', target_redaction_version = NULL,
                         redaction_version = ?, updated_at = ?
-                    WHERE job_id = ?
+                    WHERE job_id = ? AND cancel_requested = 0
                     """,
                     (
                         manifest["redaction_version"],
