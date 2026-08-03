@@ -22,6 +22,14 @@ class LeaseLostError(DomainError):
     pass
 
 
+class AttemptSupersededError(DomainError):
+    pass
+
+
+class StaleInputError(DomainError):
+    pass
+
+
 class ManifestAlreadyPublishedError(DomainError):
     pass
 

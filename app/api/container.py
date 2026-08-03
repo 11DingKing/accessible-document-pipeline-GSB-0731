@@ -35,7 +35,12 @@ class Container:
     lease_config: LeaseConfig
     catalog: dict
 
-    def build_worker(self, worker_id: str | None = None) -> Worker:
+    def build_worker(
+        self,
+        worker_id: str | None = None,
+        *,
+        disable_renewal: bool = False,
+    ) -> Worker:
         return Worker(
             repo=self.repo,
             processor=self.processor,
@@ -43,6 +48,7 @@ class Container:
             clock=self.clock,
             worker_id=worker_id,
             lease_config=self.lease_config,
+            disable_renewal=disable_renewal,
         )
 
 

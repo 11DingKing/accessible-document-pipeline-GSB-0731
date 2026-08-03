@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from typing import Callable
 
 from app.domain.enums import JobStatus, PageStatus
-from app.domain.exceptions import LeaseLostError, OcrFailedError
+from app.domain.exceptions import (
+    AttemptSupersededError,
+    LeaseLostError,
+    OcrFailedError,
+    StaleInputError,
+)
 from app.domain.ports import ClockPort, JobRepository
 from app.domain.services import (
     DocumentProcessor,
@@ -34,6 +39,7 @@ class Worker:
         worker_id: str | None = None,
         lease_config: LeaseConfig | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        disable_renewal: bool = False,
     ) -> None:
         self.repo = repo
         self.processor = processor
@@ -43,6 +49,7 @@ class Worker:
         self.lease_config = lease_config or LeaseConfig()
         self._sleep = sleep_fn or self._default_sleep
         self._stop = threading.Event()
+        self._disable_renewal = disable_renewal
 
     @staticmethod
     def _default_sleep(seconds: float) -> None:
@@ -131,6 +138,8 @@ class Worker:
                 - self.lease_config.renew_before_seconds,
             )
             while not stop_renewer.wait(interval):
+                if self._disable_renewal:
+                    continue
                 ok = self.repo.renew_page_lease(
                     job_id, page["page_id"], self.worker_id, self._lease_expiry()
                 )
@@ -151,11 +160,12 @@ class Worker:
         try:
             self.processor.process_page(ctx, page)
             log.info("worker %s completed page %s", self.worker_id, page["page_id"])
-        except LeaseLostError:
+        except (LeaseLostError, AttemptSupersededError, StaleInputError) as exc:
             log.warning(
-                "worker %s lost lease on %s; another worker may take over",
+                "worker %s lost page %s (%s); another worker may take over",
                 self.worker_id,
                 page["page_id"],
+                type(exc).__name__,
             )
         except OcrFailedError as exc:
             log.error("page %s failed permanently: %s", page["page_id"], exc)

@@ -69,7 +69,15 @@ class JobRepository(Protocol):
     def create_pages(self, job_id: str, pages: list[dict[str, Any]]) -> None:
         ...
 
-    def update_page(self, job_id: str, page_id: str, fields: dict[str, Any]) -> None:
+    def update_page(
+        self,
+        job_id: str,
+        page_id: str,
+        fields: dict[str, Any],
+        *,
+        expect_owner: str | None = None,
+        expect_attempt_id: str | None = None,
+    ) -> bool:
         ...
 
     def get_page(self, job_id: str, page_id: str) -> dict[str, Any] | None:
@@ -78,6 +86,27 @@ class JobRepository(Protocol):
     def claim_next_page(
         self, job_id: str, worker_id: str, now_iso: str, lease_expires_iso: str
     ) -> dict[str, Any] | None:
+        ...
+
+    def record_attempt_input(
+        self, job_id: str, page_id: str, attempt_id: str, input_hash: str
+    ) -> None:
+        ...
+
+    def complete_attempt(
+        self,
+        job_id: str,
+        page_id: str,
+        attempt_id: str,
+        *,
+        status: str,
+        content_hash: str | None,
+        error: str | None,
+        finished_at: str,
+    ) -> None:
+        ...
+
+    def list_attempts(self, job_id: str, page_id: str) -> list[dict[str, Any]]:
         ...
 
     def renew_page_lease(

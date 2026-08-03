@@ -24,3 +24,11 @@ class PageKind(str, Enum):
 class BlockRole(str, Enum):
     HEADING = "heading"
     PARAGRAPH = "paragraph"
+
+
+class AttemptStatus(str, Enum):
+    STARTED = "STARTED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    SUPERSEDED = "SUPERSEDED"
+    REJECTED = "REJECTED"

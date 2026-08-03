@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS pages (
     order_index INTEGER NOT NULL,
     status TEXT NOT NULL,
     attempt_count INTEGER NOT NULL DEFAULT 0,
+    claim_count INTEGER NOT NULL DEFAULT 0,
+    current_attempt_id TEXT,
     lease_owner TEXT,
     lease_expires_at TEXT,
     artifact_hash TEXT,
@@ -32,6 +34,22 @@ CREATE TABLE IF NOT EXISTS pages (
     PRIMARY KEY (job_id, page_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pages_claim ON pages(job_id, status, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS page_attempts (
+    attempt_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    attempt_number INTEGER NOT NULL,
+    input_hash TEXT,
+    status TEXT NOT NULL,
+    content_hash TEXT,
+    error TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    PRIMARY KEY (job_id, page_id, attempt_id)
+);
+CREATE INDEX IF NOT EXISTS idx_page_attempts_lookup ON page_attempts(job_id, page_id, attempt_number);
 
 CREATE TABLE IF NOT EXISTS artifacts (
     page_id TEXT PRIMARY KEY,

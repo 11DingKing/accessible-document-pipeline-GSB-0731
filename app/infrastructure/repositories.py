@@ -81,9 +81,10 @@ class SQLiteJobRepository:
             self.db.execute(
                 """
                 INSERT INTO pages (page_id, job_id, document_id, kind, order_index,
-                                   status, attempt_count, lease_owner, lease_expires_at,
+                                   status, attempt_count, claim_count, current_attempt_id,
+                                   lease_owner, lease_expires_at,
                                    artifact_hash, error, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)
                 """,
                 (
                     p["page_id"],
@@ -114,6 +115,7 @@ class SQLiteJobRepository:
         fields: dict[str, Any],
         *,
         expect_owner: str | None = None,
+        expect_attempt_id: str | None = None,
     ) -> bool:
         allowed = {
             "status",
@@ -121,6 +123,7 @@ class SQLiteJobRepository:
             "lease_owner",
             "lease_expires_at",
             "artifact_hash",
+            "current_attempt_id",
             "error",
             "updated_at",
         }
@@ -138,6 +141,9 @@ class SQLiteJobRepository:
         if expect_owner is not None:
             sql += " AND lease_owner = ?"
             params.append(expect_owner)
+        if expect_attempt_id is not None:
+            sql += " AND current_attempt_id = ?"
+            params.append(expect_attempt_id)
         cur = self.db.execute(sql, tuple(params))
         return cur.rowcount > 0
 
@@ -167,10 +173,41 @@ class SQLiteJobRepository:
                 if row is None:
                     conn.execute("COMMIT")
                     return None
+
+                page_id = row["page_id"]
+                attempt_number = int(row["claim_count"] or 0) + 1
+                attempt_id = f"{page_id}-attempt-{attempt_number}"
+
+                conn.execute(
+                    """
+                    UPDATE page_attempts
+                    SET status = 'SUPERSEDED', finished_at = ?
+                    WHERE job_id = ? AND page_id = ? AND status = 'STARTED'
+                    """,
+                    (now_iso, job_id, page_id),
+                )
+
+                conn.execute(
+                    """
+                    INSERT INTO page_attempts
+                        (attempt_id, job_id, page_id, worker_id, attempt_number,
+                         input_hash, status, content_hash, error, started_at, finished_at)
+                    VALUES (?, ?, ?, ?, ?, NULL, 'STARTED', NULL, NULL, ?, NULL)
+                    """,
+                    (attempt_id, job_id, page_id, worker_id, attempt_number, now_iso),
+                )
+
                 cur = conn.execute(
                     """
                     UPDATE pages
-                    SET status = 'PROCESSING', lease_owner = ?, lease_expires_at = ?, updated_at = ?
+                    SET status = 'PROCESSING',
+                        lease_owner = ?,
+                        lease_expires_at = ?,
+                        claim_count = ?,
+                        current_attempt_id = ?,
+                        attempt_count = 0,
+                        error = NULL,
+                        updated_at = ?
                     WHERE job_id = ? AND page_id = ?
                       AND (status = 'PENDING'
                            OR (status = 'PROCESSING'
@@ -179,21 +216,65 @@ class SQLiteJobRepository:
                     (
                         worker_id,
                         lease_expires_iso,
+                        attempt_number,
+                        attempt_id,
                         now_iso,
                         job_id,
-                        row["page_id"],
+                        page_id,
                         now_iso,
                     ),
                 )
                 if cur.rowcount == 0:
-                    conn.execute("COMMIT")
+                    conn.execute("ROLLBACK")
                     return None
                 conn.execute("COMMIT")
-                updated = self.get_page(job_id, row["page_id"])
+                updated = self.get_page(job_id, page_id)
                 return updated
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def record_attempt_input(
+        self, job_id: str, page_id: str, attempt_id: str, input_hash: str
+    ) -> None:
+        self.db.execute(
+            """
+            UPDATE page_attempts SET input_hash = ?
+            WHERE job_id = ? AND page_id = ? AND attempt_id = ?
+            """,
+            (input_hash, job_id, page_id, attempt_id),
+        )
+
+    def complete_attempt(
+        self,
+        job_id: str,
+        page_id: str,
+        attempt_id: str,
+        *,
+        status: str,
+        content_hash: str | None,
+        error: str | None,
+        finished_at: str,
+    ) -> None:
+        self.db.execute(
+            """
+            UPDATE page_attempts
+            SET status = ?, content_hash = ?, error = ?, finished_at = ?
+            WHERE job_id = ? AND page_id = ? AND attempt_id = ?
+            """,
+            (status, content_hash, error, finished_at, job_id, page_id, attempt_id),
+        )
+
+    def list_attempts(self, job_id: str, page_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            """
+            SELECT * FROM page_attempts
+            WHERE job_id = ? AND page_id = ?
+            ORDER BY attempt_number ASC
+            """,
+            (job_id, page_id),
+        ).fetchall()
+        return [_attempt_row(r) for r in rows]
 
     def renew_page_lease(
         self, job_id: str, page_id: str, worker_id: str, lease_expires_iso: str
@@ -355,11 +436,29 @@ def _page_row(row: sqlite3.Row) -> dict[str, Any]:
         "order_index": row["order_index"],
         "status": row["status"],
         "attempt_count": row["attempt_count"],
+        "claim_count": row["claim_count"],
+        "current_attempt_id": row["current_attempt_id"],
         "lease_owner": row["lease_owner"],
         "lease_expires_at": row["lease_expires_at"],
         "artifact_hash": row["artifact_hash"],
         "error": row["error"],
         "updated_at": row["updated_at"],
+    }
+
+
+def _attempt_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "attempt_id": row["attempt_id"],
+        "job_id": row["job_id"],
+        "page_id": row["page_id"],
+        "worker_id": row["worker_id"],
+        "attempt_number": row["attempt_number"],
+        "input_hash": row["input_hash"],
+        "status": row["status"],
+        "content_hash": row["content_hash"],
+        "error": row["error"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
     }
 
 
